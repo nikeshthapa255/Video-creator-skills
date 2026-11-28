@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://trip-cinema-studio.local/schemas/style-pack.schema.json",
   "title": "Trip Cinema Studio Declarative Style Pack Schema",
-  "description": "Declarative visual, typography, color grade, texture, layout, graphic card, transition, pacing, and audio specification for Trip Cinema Studio v0.2.0.",
+  "description": "Declarative visual, typography, color grade, texture, layout, graphic card, transition, pacing, and audio specification for Trip Cinema Studio v0.3.0.",
   "type": "object",
   "required": [
     "style_id",
@@ -211,7 +211,12 @@
             "triptych_3up_video",
             "bento_living_grid",
             "polaroid_stack",
-            "super8_frame"
+            "super8_frame",
+            "ambient_editorial_diptych",
+            "ambient_bento_kinetic",
+            "pip_floating_story",
+            "cinema_split_top_bottom",
+            "dynamic_triptych_motion"
           ]
         },
         "supported_layouts": {
@@ -227,7 +232,12 @@
               "triptych_3up_video",
               "bento_living_grid",
               "polaroid_stack",
-              "super8_frame"
+              "super8_frame",
+              "ambient_editorial_diptych",
+              "ambient_bento_kinetic",
+              "pip_floating_story",
+              "cinema_split_top_bottom",
+              "dynamic_triptych_motion"
             ]
           }
         },
@@ -373,6 +383,7 @@
         "max_identical_duration_run",
         "allow_speed_ramps",
         "max_speed_ramp_ratio",
+        "max_action_trope_repeats",
         "prefer_static_frames",
         "wave_fast_burst_max",
         "enable_blooper_stinger_default",
@@ -389,6 +400,12 @@
         "max_identical_duration_run": { "type": "integer", "minimum": 2, "maximum": 10 },
         "allow_speed_ramps": { "type": "boolean" },
         "max_speed_ramp_ratio": { "type": "number", "minimum": 0.0, "maximum": 0.35 },
+        "max_action_trope_repeats": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "description": "Maximum allowed repeats of a signature action trope (e.g. speed ramp or whip-pan burst) across the film."
+        },
         "prefer_static_frames": { "type": "boolean" },
         "wave_fast_burst_max": { "type": "integer", "minimum": 2, "maximum": 10 },
         "enable_blooper_stinger_default": { "type": "boolean" },
@@ -406,6 +423,7 @@
         "default_j_cut_sec",
         "default_l_cut_sec",
         "sfx_pack",
+        "sfx_policy",
         "music_genre_hint"
       ],
       "properties": {
@@ -426,6 +444,11 @@
             "projector_reel",
             "sitcom_pop_rewind"
           ]
+        },
+        "sfx_policy": {
+          "type": "string",
+          "enum": ["minimal_prestige", "accented_opt_in"],
+          "description": "Controls whether transition/motion SFX stay restrained documentary foley or opt-in accented SFX."
         },
         "music_genre_hint": { "type": "string" }
       }

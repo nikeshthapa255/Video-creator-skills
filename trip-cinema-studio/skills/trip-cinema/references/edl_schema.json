@@ -34,15 +34,19 @@
       "default": "cinema_doc",
       "description": "Declarative Style Pack preset ID matching skills/trip-cinema/styles/<style_id>.json."
     },
+    "style_pack_path": {
+      "type": "string",
+      "description": "Optional path to a custom Style Pack JSON overriding skills/trip-cinema/styles/<style_id>.json."
+    },
     "look_id": {
       "type": "string",
-      "enum": [
+      "examples": [
         "warm_film",
         "moody_teal_orange",
         "clean_natural",
         "soft_atmospheric"
       ],
-      "description": "Optional explicit color grade override; defaults to the active Style Pack's color_grade."
+      "description": "Optional explicit color grade override (built-in look preset or custom Style Pack look ID)."
     },
     "color_look": {
       "type": "string",
@@ -101,13 +105,23 @@
       "type": "object",
       "properties": {
         "audio_path": { "type": "string" },
-        "source_type": { "type": "string", "enum": ["cc0", "lyria_3_5", "user_local"] },
+        "source_type": { "type": "string" },
         "bpm": { "type": "number", "minimum": 30, "maximum": 240 },
         "target_lufs": { "type": "number", "default": -14 },
         "target_lra": { "type": "number", "default": 9 },
         "beat_map_path": { "type": "string" },
         "volume": { "type": "number", "minimum": 0, "maximum": 1.5 }
       }
+    },
+    "sfx_map": {
+      "type": "object",
+      "description": "Named SFX cue map from sfx_id (e.g. 'tadum') to local WAV/M4A file paths.",
+      "additionalProperties": { "type": "string" }
+    },
+    "sfx_policy": {
+      "type": "string",
+      "enum": ["minimal_prestige", "accented_opt_in"],
+      "description": "SFX editorial policy: 'minimal_prestige' bans synthetic slideshow SFX (whoosh/shutter/riser/sub_drop/pop/glitch/rewind) while permitting bespoke ident stings and ambient foley."
     },
     "chapters": {
       "type": "array",
@@ -254,10 +268,53 @@
               "triptych_3up_video",
               "bento_living_grid",
               "polaroid_stack",
-              "super8_frame"
+              "super8_frame",
+              "ambient_editorial_diptych",
+              "ambient_bento_kinetic",
+              "pip_floating_story",
+              "cinema_split_top_bottom",
+              "dynamic_triptych_motion"
             ],
             "default": "single",
             "description": "Visual composition layout for single or multi-source shots."
+          },
+          "dynamic_layout": {
+            "type": "string",
+            "enum": [
+              "ambient_editorial_diptych",
+              "ambient_bento_kinetic",
+              "pip_floating_story",
+              "cinema_split_top_bottom",
+              "dynamic_triptych_motion"
+            ],
+            "description": "Borderless living-bokeh dynamic collage template rendered via dynamic_collages.py."
+          },
+          "badge_text": {
+            "type": "string",
+            "description": "Optional frosted-glass dark milestone pill text rendered on dynamic collages (e.g. 'HIMALAYA · 2,900 M')."
+          },
+          "pip_corner": {
+            "type": "string",
+            "enum": ["bottom_left", "bottom_right"],
+            "default": "bottom_right",
+            "description": "Corner placement for floating portrait PiP card in pip_floating_story."
+          },
+          "bottom_enter_delay_sec": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0,
+            "description": "Delay in seconds before the bottom POV strip glides into cinema_split_top_bottom."
+          },
+          "clink_time_sec": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Peak timestamp in seconds for the luminous warm-gold hairline seam bloom in cinema_split_top_bottom."
+          },
+          "strip_fg_width": {
+            "type": "integer",
+            "minimum": 320,
+            "default": 1380,
+            "description": "Centered widescreen foreground strip width (px at 1920w) in cinema_split_top_bottom flanked by blurred wings."
           },
           "aspect_handling": {
             "type": "string",
@@ -277,7 +334,7 @@
             "type": "array",
             "minItems": 2,
             "maxItems": 4,
-            "description": "Concurrent video and/or photo sources for split_2up_video, triptych_3up_video, bento_living_grid, polaroid_stack, or split_diptych_pair.",
+            "description": "Concurrent video and/or photo sources for multi-tile and dynamic_layout collages.",
             "items": {
               "type": "object",
               "required": ["source_path", "media_type"],
@@ -286,13 +343,50 @@
                 "media_type": { "type": "string", "enum": ["photo", "video"] },
                 "in_sec": { "type": "number", "minimum": 0, "default": 0 },
                 "out_sec": { "type": "number", "minimum": 0 },
+                "render_in_sec": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Optional exact render start timestamp overriding in_sec (e.g. for frame-locked dual-POV sync)."
+                },
+                "speed": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "default": 1.0,
+                  "description": "Playback speed multiplier for this video tile (e.g. 0.85 for subtle dual-POV timing sync)."
+                },
                 "source_duration_sec": { "type": "number", "minimum": 0 },
                 "focal_anchor": { "$ref": "#/$defs/focal_anchor" },
+                "y_crop_range": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": { "type": "number", "minimum": 0, "maximum": 1 },
+                  "description": "Normalized vertical [y0, y1] slice cropped before fitting into cinema_split_top_bottom strips."
+                },
+                "center_shift_x": {
+                  "type": "number",
+                  "default": 0,
+                  "description": "Horizontal pixel offset (at 1920w) shifting the subject framing in cinema_split_top_bottom."
+                },
+                "allow_aspect_crop": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Explicit opt-in allowing aspect mismatch >1.85x on this tile."
+                },
                 "caption": { "type": "string" },
                 "date_label": { "type": "string" },
                 "audio_lead": { "type": "boolean", "default": false },
                 "weight": { "type": "number", "exclusiveMinimum": 0, "default": 1.0 },
-                "has_human_closeup": { "type": "boolean", "default": false }
+                "has_human_closeup": { "type": "boolean", "default": false },
+                "action_trope": {
+                  "type": "string",
+                  "description": "Detected repeating action trope tag (e.g. 'head_turn_reveal', 'silent_talking')."
+                },
+                "expression_flags": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "description": "Facial/candid flags (e.g. 'eyes_closed', 'tongue_out', 'unflattering_bg'); blocked on non-bloopers."
+                }
               }
             }
           },
@@ -492,6 +586,19 @@
             "minimum": 0,
             "default": 0,
             "description": "Fade-out duration in seconds."
+          },
+          "action_trope": {
+            "type": "string",
+            "description": "Detected repeating action trope tag (e.g. 'head_turn_reveal', 'silent_talking')."
+          },
+          "editorial_note": {
+            "type": "string",
+            "description": "Concise director's note explaining why this shot/cut earns its spot in the sequence."
+          },
+          "expression_flags": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Facial/candid flags (e.g. 'eyes_closed', 'tongue_out', 'unflattering_bg'); blocked on non-bloopers and cast_intro."
           }
         }
       }

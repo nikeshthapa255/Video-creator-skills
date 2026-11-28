@@ -111,6 +111,7 @@
     "max_identical_duration_run": 4,
     "allow_speed_ramps": true,
     "max_speed_ramp_ratio": 0.10,
+    "max_action_trope_repeats": 2,
     "prefer_static_frames": false,
     "wave_fast_burst_max": 5,
     "enable_blooper_stinger_default": true,
@@ -125,6 +126,7 @@
     "default_j_cut_sec": 0.5,
     "default_l_cut_sec": 0.5,
     "sfx_pack": "sitcom_pop_rewind",
+    "sfx_policy": "accented_opt_in",
     "music_genre_hint": "Funky sitcom brass, upbeat feel-good indie pop, or playful acoustic rhythm."
   }
 }

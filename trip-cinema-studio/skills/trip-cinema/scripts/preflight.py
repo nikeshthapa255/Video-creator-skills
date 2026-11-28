@@ -89,6 +89,15 @@ CLI_CHECKS: list[dict[str, Any]] = [
         "linux_hint": "Install the Antigravity Gemini API plugin",
         "purpose": "Optional Lyria 3.5 BGM previews and Veo/Omni scenic I2V",
     },
+    {
+        "name": "tesseract",
+        "args": ["tesseract", "--version"],
+        "required": False,
+        "optional_group": "v0.3_intelligence",
+        "macos_hint": "brew install tesseract",
+        "linux_hint": "sudo apt-get install -y tesseract-ocr",
+        "purpose": "Optional signboard OCR and verified altitude hints (--ocr-signboards)",
+    },
 ]
 
 PYTHON_PACKAGES: list[dict[str, str]] = [
@@ -110,12 +119,31 @@ PYTHON_PACKAGES: list[dict[str, str]] = [
     {
         "name": "librosa",
         "pip_name": "librosa",
-        "purpose": "High-accuracy BPM, beat, and downbeat extraction",
+        "optional_group": "v0.3_intelligence",
+        "purpose": "High-accuracy BPM, beat, downbeat, and harmonic key extraction",
     },
     {
         "name": "insightface",
         "pip_name": "insightface",
         "purpose": "Optional local VIP face clustering (never sent to cloud)",
+    },
+    {
+        "name": "faster_whisper",
+        "pip_name": "faster-whisper",
+        "optional_group": "v0.3_intelligence",
+        "purpose": "Optional fast CPU int8 multilingual speech transcription (transcribe_clips.py)",
+    },
+    {
+        "name": "whisper",
+        "pip_name": "openai-whisper",
+        "optional_group": "v0.3_intelligence",
+        "purpose": "Optional OpenAI Whisper fallback for speech transcription",
+    },
+    {
+        "name": "pytesseract",
+        "pip_name": "pytesseract",
+        "optional_group": "v0.3_intelligence",
+        "purpose": "Optional Python wrapper for Tesseract signboard OCR",
     },
 ]
 
@@ -197,16 +225,22 @@ def run_preflight() -> dict[str, Any]:
 
     cli_results: dict[str, Any] = {}
     install_hints: list[str] = []
+    optional_v03_hints: list[str] = []
 
     for item in CLI_CHECKS:
         res = _run_version_check(item["args"])
         res["required"] = item["required"]
         res["purpose"] = item["purpose"]
+        group = item.get("optional_group", "core")
+        res["optional_group"] = group
         hint = item["macos_hint"] if is_macos else item["linux_hint"]
         res["install_hint"] = hint
         cli_results[item["name"]] = res
         if not res["available"] and not hint.startswith("N/A"):
-            install_hints.append(f"{item['name']}: {hint}")
+            if group == "v0.3_intelligence":
+                optional_v03_hints.append(f"{item['name']}: {hint}")
+            else:
+                install_hints.append(f"{item['name']}: {hint}")
 
     ffmpeg_filters = (
         _check_ffmpeg_filters()
@@ -215,17 +249,27 @@ def run_preflight() -> dict[str, Any]:
     )
 
     py_results: dict[str, Any] = {}
-    missing_pip: list[str] = []
+    missing_core_pip: list[str] = []
+    missing_v03_pip: list[str] = []
     for pkg in PYTHON_PACKAGES:
         res = _check_python_package(pkg["name"])
         res["pip_name"] = pkg["pip_name"]
         res["purpose"] = pkg["purpose"]
+        group = pkg.get("optional_group", "core")
+        res["optional_group"] = group
         py_results[pkg["name"]] = res
         if not res["available"]:
-            missing_pip.append(pkg["pip_name"])
+            if group == "v0.3_intelligence":
+                missing_v03_pip.append(pkg["pip_name"])
+            else:
+                missing_core_pip.append(pkg["pip_name"])
 
-    if missing_pip:
-        install_hints.append(f"python packages: pip install {' '.join(missing_pip)}")
+    if missing_core_pip:
+        install_hints.append(f"python packages: pip install {' '.join(missing_core_pip)}")
+    if missing_v03_pip:
+        optional_v03_hints.append(
+            f"optional v0.3 python packages: pip install {' '.join(missing_v03_pip)}"
+        )
 
     ready_for_zero_cost = (
         cli_results["ffmpeg"]["available"] and cli_results["ffprobe"]["available"]
@@ -233,6 +277,21 @@ def run_preflight() -> dict[str, Any]:
     ready_for_ingest_fallback = is_macos and (
         cli_results["sips"]["available"] or cli_results["mdls"]["available"]
     )
+    speech_transcribe_ready = bool(
+        py_results["faster_whisper"]["available"] or py_results["whisper"]["available"]
+    )
+    ocr_ready = bool(cli_results["tesseract"]["available"])
+    librosa_ready = bool(py_results["librosa"]["available"])
+
+    optional_v03_tools = {
+        "cli": {
+            k: v for k, v in cli_results.items() if v.get("optional_group") == "v0.3_intelligence"
+        },
+        "python_packages": {
+            k: v for k, v in py_results.items() if v.get("optional_group") == "v0.3_intelligence"
+        },
+        "install_hints": optional_v03_hints,
+    }
 
     return {
         "platform": {
@@ -245,6 +304,7 @@ def run_preflight() -> dict[str, Any]:
         "cli_tools": cli_results,
         "ffmpeg_filters": ffmpeg_filters,
         "python_packages": py_results,
+        "optional_v03_tools": optional_v03_tools,
         "capabilities": {
             "ready_for_render": ready_for_zero_cost,
             "hdr_tonemap_zscale": ffmpeg_filters["zscale"],
@@ -257,8 +317,12 @@ def run_preflight() -> dict[str, Any]:
                 cli_results["node"]["available"] and cli_results["npx"]["available"]
             ),
             "gemini_api_ready": cli_results["gemini-api"]["available"],
+            "speech_transcribe_ready": speech_transcribe_ready,
+            "ocr_ready": ocr_ready,
+            "librosa_ready": librosa_ready,
         },
         "install_hints": install_hints,
+        "optional_v03_install_hints": optional_v03_hints,
     }
 
 

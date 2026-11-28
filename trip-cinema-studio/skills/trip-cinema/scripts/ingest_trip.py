@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Deterministic media ingestion, chapter clustering, contact sheets, and Video Timeline Strips (v0.2.0).
+"""Deterministic media ingestion, chapter clustering, Dual-POV sync clustering, contact sheets, and Video Timeline Strips (v0.3.0).
 
-Supports `--input-dir`, `--file-list`, or a pre-downloaded Drive folder.
-Implements the v0.2.0 Video-First Stage 0 spec:
-  - 7-Tier Creation Date Waterfall with GoPro `mvhd` quirk guard & sequence interpolation
+Supports `--input-dir`, `--file-list`, optional `--album-index`, and optional `--ocr-signboards`.
+Implements the v0.3.0 Video-First Stage 0 spec:
+  - 7-Tier Creation Date Waterfall with GoPro `mvhd` quirk guard, album-index fallback, & sequence interpolation
+  - Dual-POV timestamp-cluster & retake/resolution-upgrade detector (`sync_clusters`)
+  - Optional lightweight Tesseract signboard OCR & verified altitude extraction (`--ocr-signboards`)
   - FPS extraction (`slow_mo_eligible: fps >= 50`), HDR detection, and GPS altitude parsing
   - `--video-strips` mode rendering `1800x360` Multi-Frame Video Timeline Strips via
     FFmpeg keyframe seek + 8 kHz mono PCM pipe for RMS audio peaks & wind classification
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import difflib
 import hashlib
 import json
 import math
@@ -36,6 +39,11 @@ SUPPORTED_EXTS = IMAGE_EXTS | VIDEO_EXTS
 GOPRO_NAME_RE = re.compile(r"^(?:GX|GH|GP|GOPR)\d+", re.IGNORECASE)
 SEQUENCE_STEM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?)[_-]?(\d{3,6})$")
 ISO6709_RE = re.compile(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?")
+ALTITUDE_OCR_RE = re.compile(r"\b(\d{1,2},?\d{3})\s*(m|mtrs?|meters?|ft|feet)\b", re.IGNORECASE)
+COPY_SUFFIX_RE = re.compile(
+    r"(?:[_-]?(?:720p|1080p|2160p|4k|uhd|hd|sd|low|high|copy|wa|whatsapp|orig|original|edit|edited|\(\d+\)))+$",
+    re.IGNORECASE,
+)
 
 
 def _tool_exists(cmd: list[str]) -> bool:
@@ -427,6 +435,10 @@ def _extract_ffprobe(path: Path) -> dict[str, Any]:
         out["creation_time"] = tags_lower["creation_time"]
     if tags_lower.get("com.apple.quicktime.model"):
         out["camera_model"] = tags_lower["com.apple.quicktime.model"]
+    elif tags_lower.get("model"):
+        out["camera_model"] = tags_lower["model"]
+    elif tags_lower.get("camera_model"):
+        out["camera_model"] = tags_lower["camera_model"]
     if tags_lower.get("com.apple.quicktime.location.iso6709"):
         lat, lon, alt = _parse_iso6709(tags_lower["com.apple.quicktime.location.iso6709"])
         if lat is not None and lon is not None:
@@ -1225,6 +1237,390 @@ def _collect_paths(input_dir: str | None, file_list: str | None) -> list[Path]:
     return unique
 
 
+def _load_album_index(album_index_path: Path | None) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load optional `./work/album_index.json` mapping paths/filenames to contributor & fallback timestamps."""
+    by_path: dict[str, dict[str, Any]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
+    if album_index_path is None or not album_index_path.is_file():
+        return by_path, by_name
+    try:
+        raw = json.loads(album_index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return by_path, by_name
+
+    def _normalize_record(rec: dict[str, Any], key_hint: str = "") -> dict[str, Any]:
+        contrib = (
+            rec.get("contributor_name")
+            or rec.get("contributor")
+            or rec.get("author")
+            or rec.get("owner")
+            or rec.get("uploaded_by")
+        )
+        ts_epoch: float | None = None
+        if rec.get("timestamp_epoch") is not None:
+            try:
+                ts_epoch = float(rec["timestamp_epoch"])
+            except (TypeError, ValueError):
+                ts_epoch = None
+        if ts_epoch is None:
+            for k in ("timestamp_iso", "creation_time", "created_at", "taken_at", "date"):
+                if rec.get(k):
+                    ts_epoch = _parse_iso_to_epoch(str(rec[k]))
+                    if ts_epoch is not None:
+                        break
+        return {
+            "contributor_name": str(contrib).strip() if contrib else None,
+            "timestamp_epoch": ts_epoch,
+            "camera_model": rec.get("camera_model") or rec.get("model"),
+            "key_hint": key_hint,
+        }
+
+    records: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                records.append(("", entry))
+    elif isinstance(raw, dict):
+        container = None
+        for list_key in ("items", "assets", "files", "media"):
+            if isinstance(raw.get(list_key), list):
+                container = raw[list_key]
+                break
+        if container is not None:
+            for entry in container:
+                if isinstance(entry, dict):
+                    records.append(("", entry))
+        else:
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    records.append((str(k), v))
+
+    for key_hint, entry in records:
+        norm = _normalize_record(entry, key_hint=key_hint)
+        path_candidates = [
+            entry.get("source_path"),
+            entry.get("local_path"),
+            entry.get("path"),
+            key_hint if ("/" in key_hint or "\\" in key_hint) else None,
+        ]
+        name_candidates = [
+            entry.get("filename"),
+            entry.get("name"),
+            key_hint if key_hint else None,
+        ]
+        for pc in path_candidates:
+            if pc:
+                try:
+                    resolved = str(Path(str(pc)).expanduser().resolve())
+                except OSError:
+                    resolved = str(pc)
+                by_path[resolved] = norm
+                by_name.setdefault(Path(str(pc)).name.lower(), norm)
+        for nc in name_candidates:
+            if nc:
+                by_name[Path(str(nc)).name.lower()] = norm
+    return by_path, by_name
+
+
+def _normalize_retake_stem(filename: str) -> str:
+    stem = Path(filename).stem.strip().lower()
+    prev = None
+    while prev != stem:
+        prev = stem
+        stem = COPY_SUFFIX_RE.sub("", stem).strip("_- ")
+    return stem
+
+
+def _videos_filename_proximal(name_a: str, name_b: str, res_differs: bool) -> bool:
+    stem_a = _normalize_retake_stem(name_a)
+    stem_b = _normalize_retake_stem(name_b)
+    if not stem_a or not stem_b:
+        return False
+    if stem_a == stem_b:
+        return True
+    ma = SEQUENCE_STEM_RE.match(Path(name_a).stem)
+    mb = SEQUENCE_STEM_RE.match(Path(name_b).stem)
+    if ma and mb and ma.group(1).lower() == mb.group(1).lower():
+        if abs(int(ma.group(2)) - int(mb.group(2))) <= 2:
+            return True
+    ratio = difflib.SequenceMatcher(None, stem_a, stem_b).ratio()
+    if ratio >= 0.80:
+        return True
+    if res_differs and ratio >= 0.65:
+        return True
+    return False
+
+
+def detect_dual_pov_clusters(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect Dual-POV simultaneous camera clusters and retake/resolution-upgrade pairs.
+
+    Rule (a): |t_A - t_B| <= 20.0s AND (camera_model differs OR contributor_name differs).
+    Rule (b): |t_A - t_B| <= 90.0s AND same orientation AND aspect ratio <= 1.15x
+              AND (similar duration OR filename proximity).
+    """
+    for it in items:
+        it["sync_cluster"] = None
+
+    videos = [
+        it for it in items
+        if it.get("media_type") == "video" and it.get("timestamp_epoch") is not None
+    ]
+    videos.sort(key=lambda x: (float(x["timestamp_epoch"]), x.get("filename", "")))
+    n = len(videos)
+    if n < 2:
+        return []
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x: int, y: int) -> None:
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[ry] = rx
+
+    edges: list[tuple[int, int, float, str]] = []
+    for i in range(n):
+        a = videos[i]
+        t_a = float(a["timestamp_epoch"])
+        cam_a = str(a.get("camera_model") or "").strip().lower()
+        contrib_a = str(a.get("contributor_name") or "").strip().lower()
+        ori_a = str(a.get("orientation") or "unknown")
+        wa, ha = a.get("width") or 0, a.get("height") or 0
+        ar_a = (wa / ha) if (wa > 0 and ha > 0) else None
+        dur_a = float(a.get("duration_sec") or 0.0)
+
+        for j in range(i + 1, n):
+            b = videos[j]
+            t_b = float(b["timestamp_epoch"])
+            delta_sec = abs(t_b - t_a)
+            if delta_sec > 90.0:
+                break
+
+            cam_b = str(b.get("camera_model") or "").strip().lower()
+            contrib_b = str(b.get("contributor_name") or "").strip().lower()
+            cam_diff = bool((cam_a or cam_b) and cam_a != cam_b)
+            contrib_diff = bool((contrib_a or contrib_b) and contrib_a != contrib_b)
+
+            rule_a = (delta_sec <= 20.0) and (cam_diff or contrib_diff)
+
+            ori_b = str(b.get("orientation") or "unknown")
+            wb, hb = b.get("width") or 0, b.get("height") or 0
+            ar_b = (wb / hb) if (wb > 0 and hb > 0) else None
+            dur_b = float(b.get("duration_sec") or 0.0)
+
+            ar_ok = False
+            if ar_a is not None and ar_b is not None:
+                ar_ratio = max(ar_a, ar_b) / max(min(ar_a, ar_b), 1e-6)
+                ar_ok = ar_ratio <= 1.15
+
+            same_orient = (ori_a != "unknown") and (ori_a == ori_b)
+            similar_dur = (
+                dur_a > 0.0
+                and dur_b > 0.0
+                and abs(dur_a - dur_b) <= max(2.0, 0.25 * max(dur_a, dur_b))
+            )
+            res_differs = (wa * ha > 0 and wb * hb > 0 and (wa * ha != wb * hb))
+            fn_prox = _videos_filename_proximal(a.get("filename", ""), b.get("filename", ""), res_differs)
+
+            rule_b = (delta_sec <= 90.0) and same_orient and ar_ok and (similar_dur or fn_prox)
+
+            if rule_a or rule_b:
+                union(i, j)
+                reason = "both" if (rule_a and rule_b) else ("dual_pov_camera_or_contributor" if rule_a else "retake_or_resolution_upgrade")
+                edges.append((i, j, delta_sec, reason))
+
+    components: dict[int, list[int]] = {}
+    for idx in range(n):
+        components.setdefault(find(idx), []).append(idx)
+
+    multi_comps = [idxs for idxs in components.values() if len(idxs) >= 2]
+    multi_comps.sort(key=lambda idxs: min(float(videos[k]["timestamp_epoch"]) for k in idxs))
+
+    sync_clusters: list[dict[str, Any]] = []
+    for c_num, idxs in enumerate(multi_comps, start=1):
+        cluster_id = f"dual_pov_{c_num:03d}"
+        idxs_set = set(idxs)
+        members = [videos[k] for k in sorted(idxs, key=lambda k: (float(videos[k]["timestamp_epoch"]), videos[k]["id"]))]
+        member_ids = [m["id"] for m in members]
+        comp_edges = [e for e in edges if e[0] in idxs_set and e[1] in idxs_set]
+
+        # Select recommended_pair: prefer dual_pov rule_a edge, then highest combined pixels, then smallest delta
+        def _edge_rank(e: tuple[int, int, float, str]) -> tuple[int, int, float]:
+            u, v, dt_s, rsn = e
+            is_dual = 0 if rsn in {"dual_pov_camera_or_contributor", "both"} else 1
+            pix = -((videos[u].get("width") or 0) * (videos[u].get("height") or 0) + (videos[v].get("width") or 0) * (videos[v].get("height") or 0))
+            return (is_dual, pix, dt_s)
+
+        best_edge = min(comp_edges, key=_edge_rank)
+        u_item, v_item = videos[best_edge[0]], videos[best_edge[1]]
+        pair_ordered = sorted([u_item, v_item], key=lambda x: (float(x["timestamp_epoch"]), x["id"]))
+        recommended_pair = [pair_ordered[0]["id"], pair_ordered[1]["id"]]
+        pair_delta_sec = round(best_edge[2], 3)
+
+        # Resolution upgrade detection across cluster members
+        sized = [m for m in members if (m.get("width") or 0) > 0 and (m.get("height") or 0) > 0]
+        resolution_upgrade_note: str | None = None
+        if len(sized) >= 2:
+            best_res = max(sized, key=lambda m: (m["width"] * m["height"], m.get("duration_sec") or 0.0))
+            worst_res = min(sized, key=lambda m: (m["width"] * m["height"], -(m.get("duration_sec") or 0.0)))
+            best_pix = best_res["width"] * best_res["height"]
+            worst_pix = worst_res["width"] * worst_res["height"]
+            if worst_pix > 0 and (best_pix / worst_pix) >= 1.2:
+                pct = int(round(((best_pix / worst_pix) - 1.0) * 100.0))
+                resolution_upgrade_note = (
+                    f"Prefer {best_res['id']} ({best_res['width']}x{best_res['height']}) over "
+                    f"{worst_res['id']} ({worst_res['width']}x{worst_res['height']}) "
+                    f"(+{pct}% pixels — resolution upgrade/retake)"
+                )
+
+        reasons = sorted({e[3] for e in comp_edges})
+        cluster_reason = "both" if ("both" in reasons or len(reasons) > 1) else reasons[0]
+
+        for m in members:
+            m_t = float(m["timestamp_epoch"])
+            partners = [o for o in members if o["id"] != m["id"]]
+            min_dt = min(abs(float(o["timestamp_epoch"]) - m_t) for o in partners)
+            m["sync_cluster"] = {
+                "cluster_id": cluster_id,
+                "partner_ids": [o["id"] for o in partners],
+                "delta_sec": round(min_dt, 3),
+                "recommended_pair": recommended_pair,
+                "resolution_upgrade_note": resolution_upgrade_note,
+            }
+
+        sync_clusters.append(
+            {
+                "cluster_id": cluster_id,
+                "member_ids": member_ids,
+                "recommended_pair": recommended_pair,
+                "delta_sec": pair_delta_sec,
+                "match_reason": cluster_reason,
+                "cameras": sorted({str(m["camera_model"]) for m in members if m.get("camera_model")}),
+                "contributors": sorted({str(m["contributor_name"]) for m in members if m.get("contributor_name")}),
+                "resolution_upgrade_note": resolution_upgrade_note,
+            }
+        )
+
+    return sync_clusters
+
+
+def _parse_altitude_from_text(text: str | None) -> float | None:
+    """Extract verified altitude in meters from signboard OCR text (`3,700 m`, `4130m`, `13,550 ft`)."""
+    if not text:
+        return None
+    candidates: list[float] = []
+    for match in ALTITUDE_OCR_RE.finditer(text):
+        raw_num = match.group(1).replace(",", "")
+        unit = match.group(2).lower()
+        try:
+            val = float(raw_num)
+        except ValueError:
+            continue
+        alt_m = round(val * 0.3048, 1) if unit.startswith("f") else round(val, 1)
+        if 50.0 <= alt_m <= 9000.0:
+            candidates.append(alt_m)
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def _ocr_image_tesseract(img_path: Path) -> str:
+    """Run lightweight tesseract CLI OCR on an image file and return cleaned text."""
+    try:
+        proc = subprocess.run(
+            ["tesseract", str(img_path), "stdout", "--psm", "6"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ""
+        raw = proc.stdout or ""
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return ""
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.splitlines()]
+    cleaned = " | ".join(ln for ln in lines if sum(ch.isalnum() for ch in ln) >= 2)
+    return cleaned[:400]
+
+
+def _run_ocr_signboards(items: list[dict[str, Any]], has_ffmpeg: bool) -> dict[str, Any]:
+    """Optionally run lightweight Tesseract OCR on candidate photos and video mid-frames."""
+    if not _tool_exists(["tesseract", "--version"]):
+        return {
+            "status": "tesseract_unavailable",
+            "scanned": 0,
+            "signboard_hits": 0,
+            "verified_altitude_hits": 0,
+        }
+
+    scanned = 0
+    signboard_hits = 0
+    alt_hits = 0
+    with tempfile.TemporaryDirectory(prefix="trip_ocr_") as tmp_s:
+        tmp_dir = Path(tmp_s)
+        for idx, item in enumerate(items):
+            src = Path(item["source_path"])
+            if not src.is_file():
+                continue
+            target_img: Path | None = None
+            if item["media_type"] == "photo":
+                # Downscale very large photos via Pillow if available for fast OCR
+                try:
+                    from PIL import Image, ImageOps  # type: ignore
+
+                    with Image.open(src) as im:
+                        im = ImageOps.exif_transpose(im).convert("RGB")
+                        if max(im.size) > 1600:
+                            im.thumbnail((1600, 1600))
+                        out_p = tmp_dir / f"ocr_{idx:04d}.png"
+                        im.save(out_p, format="PNG")
+                        target_img = out_p
+                except Exception:  # noqa: BLE001
+                    target_img = src
+            elif item["media_type"] == "video" and has_ffmpeg:
+                dur = float(item.get("duration_sec") or 2.0)
+                mid_t = max(0.0, dur * 0.5)
+                out_p = tmp_dir / f"ocr_v_{idx:04d}.png"
+                proc = subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-ss", f"{mid_t:.3f}", "-i", str(src),
+                        "-frames:v", "1", "-vf", "scale=1280:-2:force_original_aspect_ratio=decrease",
+                        str(out_p),
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_p.is_file():
+                    target_img = out_p
+
+            if target_img is None:
+                continue
+            scanned += 1
+            text = _ocr_image_tesseract(target_img)
+            alnum_count = sum(ch.isalnum() for ch in text)
+            if alnum_count >= 4:
+                item["signboard_text"] = text
+                signboard_hits += 1
+                alt_m = _parse_altitude_from_text(text)
+                if alt_m is not None:
+                    item["verified_altitude_m"] = alt_m
+                    alt_hits += 1
+
+    return {
+        "status": "ok",
+        "scanned": scanned,
+        "signboard_hits": signboard_hits,
+        "verified_altitude_hits": alt_hits,
+    }
+
+
 def ingest_trip(
     paths: list[Path],
     out_dir: Path,
@@ -1235,8 +1631,10 @@ def ingest_trip(
     video_strips: bool = False,
     batch_start: int | None = None,
     batch_end: int | None = None,
+    album_index: Path | None = None,
+    ocr_signboards: bool = False,
 ) -> dict[str, Any]:
-    """Extract metadata (7-tier dates, FPS/slow-mo, altitude), cluster chapters, and build sheets/strips."""
+    """Extract metadata (7-tier dates, FPS/slow-mo, altitude), Dual-POV clusters, chapters, and sheets/strips."""
     has_exiftool = _tool_exists(["exiftool", "-ver"])
     has_ffprobe = _tool_exists(["ffprobe", "-version"])
     has_ffmpeg = _tool_exists(["ffmpeg", "-version"])
@@ -1244,6 +1642,7 @@ def ingest_trip(
     has_sips = _tool_exists(["sips", "--version"])
 
     exif_map = _extract_exiftool_batch(paths) if has_exiftool else {}
+    album_by_path, album_by_name = _load_album_index(album_index)
 
     # Detect batch-download mtime clusters (>=3 files sharing the same 60-second mtime bucket)
     mtime_buckets: dict[int, int] = {}
@@ -1266,6 +1665,7 @@ def ingest_trip(
         media_type = "video" if ext in VIDEO_EXTS else "photo"
         stat = stats_by_path[p]
         et = exif_map.get(abs_p, {})
+        album_entry = album_by_path.get(abs_p) or album_by_name.get(p.name.lower()) or {}
         batch_mtime_suspect = mtime_buckets.get(int(stat.st_mtime // 60), 0) >= 3
 
         jpeg_exif = _read_jpeg_exif_minimal(p) if (ext in {".jpg", ".jpeg"}) else {}
@@ -1281,6 +1681,9 @@ def ingest_trip(
             mtime=stat.st_mtime,
             batch_mtime_suspect=batch_mtime_suspect,
         )
+        if epoch is None and album_entry.get("timestamp_epoch") is not None:
+            epoch = float(album_entry["timestamp_epoch"])
+            ts_source = "tier5b_album_index"
         iso_ts = dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc).isoformat() if epoch is not None else None
 
         lat = et.get("GPSLatitude")
@@ -1327,6 +1730,16 @@ def ingest_trip(
                 pass
         if (width is None or height is None) and media_type == "photo" and has_sips:
             width, height = _extract_sips_dims(p)
+        if (width is None or height is None) and media_type == "photo":
+            try:
+                from PIL import Image, ImageOps  # type: ignore
+
+                with Image.open(p) as im:
+                    im = ImageOps.exif_transpose(im)
+                    width, height = im.size
+                    dims_from_mdls = True
+            except Exception:  # noqa: BLE001
+                pass
 
         exif_orient = et.get("Orientation") or jpeg_exif.get("exif_orientation")
         rotation = abs(int(et.get("Rotation") or probe.get("rotation") or 0))
@@ -1365,6 +1778,13 @@ def ingest_trip(
         if dhash:
             seen_hashes.setdefault(dhash, item_id)
 
+        camera_model = (
+            et.get("Model")
+            or probe.get("camera_model")
+            or mdls_data.get("kMDItemAcquisitionModel")
+            or album_entry.get("camera_model")
+        )
+
         items.append(
             {
                 "id": item_id,
@@ -1389,7 +1809,11 @@ def ingest_trip(
                 "slow_mo_eligible": slow_mo_eligible,
                 "is_hdr": bool(probe.get("is_hdr", False)),
                 "color_profile": probe.get("color_profile") if media_type == "video" else "SDR_Photo",
-                "camera_model": et.get("Model") or probe.get("camera_model") or mdls_data.get("kMDItemAcquisitionModel"),
+                "camera_model": camera_model,
+                "contributor_name": album_entry.get("contributor_name"),
+                "sync_cluster": None,
+                "signboard_text": None,
+                "verified_altitude_m": None,
                 "dhash": dhash,
                 "duplicate_flags": dup_reasons,
                 "locked_by_user": False,
@@ -1403,6 +1827,19 @@ def ingest_trip(
     items.sort(key=lambda x: (x["timestamp_epoch"], x["filename"]))
     for idx, item in enumerate(items, start=1):
         item["index"] = idx
+
+    # Dual-POV Timestamp-Cluster & Retake/Resolution-Upgrade Detector
+    sync_clusters = detect_dual_pov_clusters(items)
+
+    # Optional Signboard OCR & Altitude Hints (gracefully skipped when off or tesseract absent)
+    ocr_report: dict[str, Any] = {
+        "status": "disabled",
+        "scanned": 0,
+        "signboard_hits": 0,
+        "verified_altitude_hits": 0,
+    }
+    if ocr_signboards:
+        ocr_report = _run_ocr_signboards(items, has_ffmpeg=has_ffmpeg)
 
     chapters = st_dbscan_chapters(items, eps_km=eps_km, eps_hours=eps_hours, min_samples=min_samples)
     items_by_id = {x["id"]: x for x in items}
@@ -1428,7 +1865,7 @@ def ingest_trip(
         )
 
     manifest = {
-        "schema_version": "2.0",
+        "schema_version": "3.0",
         "extractor": "exiftool+QuickTimeUTC+ffprobe" if has_exiftool else "zero-dep-exif-ffprobe-mdls-sips",
         "summary": {
             "total_assets": len(items),
@@ -1442,9 +1879,13 @@ def ingest_trip(
             "sonic_postcard_candidates": sum(1 for x in items if x.get("sonic_postcard_candidates")),
             "needs_date_confirmation_count": sum(1 for x in items if x.get("needs_date_confirmation")),
             "duplicate_candidates": sum(1 for x in items if x["duplicate_flags"]),
+            "sync_cluster_count": len(sync_clusters),
+            "ocr_status": ocr_report["status"],
+            "ocr_verified_altitude_count": sum(1 for x in items if x.get("verified_altitude_m") is not None),
             "chapter_count": len(chapters),
             "video_strips_generated": len(generated_strips),
         },
+        "sync_clusters": sync_clusters,
         "chapters": chapters,
         "contact_sheets": contact_sheets,
         "video_strips": generated_strips,
@@ -1460,12 +1901,22 @@ def ingest_trip(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Ingest trip photos/videos with 7-tier date waterfall, ST-DBSCAN chapters, contact sheets, and 1800x360 Video Timeline Strips."
+        description="Ingest trip photos/videos with 7-tier date waterfall, Dual-POV sync clustering, ST-DBSCAN chapters, contact sheets, and 1800x360 Video Timeline Strips."
     )
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--input-dir", help="Local folder or pre-downloaded Drive folder of trip media.")
     src.add_argument("--file-list", help="Text file with one media path per line.")
     parser.add_argument("--work-dir", default="./work", help="Output working directory (default: ./work).")
+    parser.add_argument(
+        "--album-index",
+        default=None,
+        help="Optional path to ./work/album_index.json for contributor_name and fallback timestamps.",
+    )
+    parser.add_argument(
+        "--ocr-signboards",
+        action="store_true",
+        help="Optional lightweight Tesseract OCR scan for trailhead signboards and verified altitude hints (gracefully skipped if tesseract is absent).",
+    )
     parser.add_argument("--eps-km", type=float, default=15.0, help="ST-DBSCAN spatial radius in km (default: 15.0).")
     parser.add_argument("--eps-hours", type=float, default=8.0, help="ST-DBSCAN temporal window in hours (default: 8.0).")
     parser.add_argument("--min-samples", type=int, default=2, help="ST-DBSCAN min samples per chapter (default: 2).")
@@ -1480,6 +1931,7 @@ def main() -> int:
     args = parser.parse_args()
 
     paths = _collect_paths(args.input_dir, args.file_list)
+    album_index_path = Path(args.album_index).expanduser().resolve() if args.album_index else None
     manifest = ingest_trip(
         paths=paths,
         out_dir=Path(args.work_dir).resolve(),
@@ -1490,6 +1942,8 @@ def main() -> int:
         video_strips=args.video_strips,
         batch_start=args.batch_start,
         batch_end=args.batch_end,
+        album_index=album_index_path,
+        ocr_signboards=args.ocr_signboards,
     )
     print(json.dumps(manifest["summary"], indent=2))
     return 0

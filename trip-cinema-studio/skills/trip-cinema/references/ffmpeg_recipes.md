@@ -65,25 +65,59 @@ Add temporal noise to prevent gradient banding and blend mixed cameras:
 noise=c0s=8:c0f=t+u
 ```
 
-## 6. Transitions and frame-locked timing
+## 6. Transitions, bell-curve light leaks, and frame-locked timing
 
 - Render every intermediate `shot_NNN.mp4` video-only (`-an -frames:v <N> -video_track_timescale 90000`) and probe actual clip durations before computing `xfade` offsets.
-- Prefer hard cuts on beats (`beat_map.json`). Use `dissolve`, `smoothleft`/`smoothright`/`smoothup`/`smoothdown`, `wipeleft`, or `zoomin` for overlap transitions. Avoid `fadewhite` whiteouts and abrupt 1-frame `boxblur` gates.
-- Split long timelines into cut-aligned segments (10 to 15 shots) and join them with `ffmpeg -f concat -safe 0 -i concat_list.txt -c copy`.
+- Prefer hard cuts on beats (`beat_map.json`).
+- **Use `transition=fade`, never `transition=dissolve`**: FFmpeg's `xfade=transition=fade` produces a clean optical cross-dissolve. FFmpeg's `transition=dissolve` uses a random pixel-stippling mask that adds harsh grain noise mid-transition. Map EDL `dissolve`, `xfade_dissolve`, `flash_cut`, `light_leak`, and `film_burn` to `fade`.
+- Keep directional whip pans snappy at `0.28s` (`smoothleft`, `smoothright`, `smoothup`, `smoothdown`). Avoid `zoomin` (which can flash neutral gray on some builds; use `smoothup` or `fade` instead), `fadewhite` whiteouts, and abrupt 1-frame `boxblur` gates.
+- Split long timelines into cut-aligned segments (10 to 15 shots) with SHA-256 sidecars (`timeline_segments/seg_NNN.sha256`), then join them with `ffmpeg -f concat -safe 0 -i concat_list.txt -c copy`.
 
-## 7. Two-pass `-14 LUFS`, `LRA=9` mastering
+### 6a. Smooth optical bell-curve `light_leak` / `film_burn`
+
+Apply a frame-evaluated sine bell curve over the overlap window `[T0, T1]` (`D = T1 - T0`) instead of a stepped `colorbalance` toggle:
 
 ```bash
-# Pass 1: Measure
-ffmpeg -i mixed.mp4 -af "loudnorm=I=-14:TP=-1.0:LRA=9:print_format=json" -f null -
-# Pass 2: Apply linear normalization using measured values
-ffmpeg -i mixed.mp4 -c:v copy -af "loudnorm=I=-14:TP=-1.0:LRA=9:measured_I=<I>:measured_TP=<TP>:measured_LRA=<LRA>:measured_thresh=<TH>:offset=<OFF>:linear=true" -c:a aac -b:a 256k -movflags +faststart final_trip.mp4
+[m]eq=brightness='0.11*sin(PI*(t-T0)/D)':gamma_r='1+0.22*sin(PI*(t-T0)/D)':gamma_g='1+0.07*sin(PI*(t-T0)/D)':gamma_b='1-0.14*sin(PI*(t-T0)/D)':saturation='1+0.20*sin(PI*(t-T0)/D)':eval=frame:enable='between(t,T0,T1)'[out]
 ```
 
-## 8. EDL-aware QA extraction and luma telemetry
+This swells smoothly into warm amber at the midpoint of the cross-fade and decays cleanly back to zero at both cut edges.
 
-Run `python3 scripts/render_trip.py --extract-qa ./output/trip_cinema.mp4 --edl ./work/edl.json --work-dir ./work` to extract all QA sheets, transition 3-frame strips, `960x540` collage checks, `<=60s` chunks, and `qa_metrics.json`. Single-frame luma/saturation inspection uses:
+## 7. Fast 2-vCPU rendering: 16-bit `33^3` `.cube` 3D LUTs & `2560px` photo proxies
+
+### 7a. Compiling multi-stage color grades to a 16-bit `33^3` `.cube` LUT
+
+Complex Style Pack color chains (`curves`, `colorbalance`, `selectivecolor`, `vibrance`) run slowly per frame on CPU. Partition per-pixel color filters from trailing spatial filters (`vignette`, `unsharp`), pipe a single `1089x33` 16-bit `rgb48le` Hald lattice (`33x33x33` RGB cube, red fastest -> green -> blue) through FFmpeg once, write a standard `.cube` file (`LUT_3D_SIZE 33`) under `./work/luts/`, and grade every shot and dynamic collage with `lut3d`:
 
 ```bash
-ffmpeg -ss <sec> -i final_trip.mp4 -frames:v 1 -vf "signalstats,metadata=mode=print:file=-" -f null -
+# Apply compiled 33^3 LUT + trailing spatial vignette
+-vf "lut3d=file='./work/luts/grade_33_<hash>.cube':interp=trilinear,vignette=angle=PI/12,noise=c0s=6:c0f=t+u,format=yuv420p"
+```
+
+Using `lut3d` matches the raw FFmpeg filter chain within `< 1/255` mean error, speeds up shot encoding several-fold, and guarantees identical color across standard FFmpeg shots and Pillow-composited dynamic collages. Pass `--no-lut` to opt out.
+
+### 7b. `2560px` upright photo proxies (`./work/photo_proxies_2x/`)
+
+Decoding 24 to 33 MP camera JPEGs repeatedly for `2x`-supersampled Ken Burns and dynamic collages wastes CPU and memory on cloud VMs. Before rendering still shots, apply `ImageOps.exif_transpose` and `LANCZOS` resize any photo with `max(width, height) > 2560` into `./work/photo_proxies_2x/` (cached by original file `mtime_ns` and `size`, while shot cache keys always hash the original source file). Pass `--no-proxies` to read originals directly.
+
+## 8. Two-pass `-14 LUFS`, `TP=-1.2`, locked `48 kHz` mastering
+
+FFmpeg's `loudnorm` filter upsamples internally to `192 kHz` and outputs `192 kHz` audio unless you lock the output sample rate. Always pass `-ar 48000 -ac 2` on pass 2 so players, mobile devices, and TVs receive standard `48 kHz` stereo AAC, and target `TP=-1.2` for safe AAC encoding headroom:
+
+```bash
+# Pass 1: Measure integrated loudness and true peak
+ffmpeg -i mixed.mp4 -af "loudnorm=I=-14:LRA=9:TP=-1.2:print_format=json" -f null -
+
+# Pass 2: Apply linear normalization and lock 48 kHz stereo output
+ffmpeg -i mixed.mp4 -c:v copy \
+  -af "loudnorm=I=-14:LRA=9:TP=-1.2:measured_I=<I>:measured_LRA=<LRA>:measured_TP=<TP>:measured_thresh=<TH>:offset=<OFF>:linear=true" \
+  -ar 48000 -ac 2 -c:a aac -b:a 256k -movflags +faststart final_trip.mp4
+```
+
+## 9. EDL-aware QA extraction and broadcast telemetry
+
+Run `python3 scripts/render_trip.py --extract-qa ./output/trip_cinema.mp4 --edl ./work/edl.json --work-dir ./work` to extract all QA contact sheets, transition 3-frame strips, `960x540` collage checks, `<=60s` chunks (in parallel), and `qa_metrics.json` (including `end_frame_luma`, `audio_sample_rate_hz`, `integrated_lufs`, `true_peak_dbtp`, and `lra_lu`). Single-frame luma/saturation inspection uses:
+
+```bash
+ffmpeg -ss <sec> -i final_trip.mp4 -an -frames:v 1 -vf "signalstats,metadata=mode=print:file=-" -f null -
 ```

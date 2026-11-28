@@ -113,6 +113,7 @@
     "max_identical_duration_run": 4,
     "allow_speed_ramps": false,
     "max_speed_ramp_ratio": 0.0,
+    "max_action_trope_repeats": 1,
     "prefer_static_frames": true,
     "wave_fast_burst_max": 5,
     "enable_blooper_stinger_default": false,
@@ -127,6 +128,7 @@
     "default_j_cut_sec": 0.4,
     "default_l_cut_sec": 0.4,
     "sfx_pack": "typewriter_bell",
+    "sfx_policy": "accented_opt_in",
     "music_genre_hint": "Whimsical baroque-pop, pizzicato chamber strings, harpsichord, glockenspiel, or accordion."
   }
 }

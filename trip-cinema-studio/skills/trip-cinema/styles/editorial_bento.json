@@ -64,7 +64,10 @@
       "split_2up_video",
       "triptych_3up_video",
       "single",
-      "blurred_bg_pillarbox"
+      "blurred_bg_pillarbox",
+      "ambient_editorial_diptych",
+      "ambient_bento_kinetic",
+      "pip_floating_story"
     ],
     "gutter_px": 14,
     "corner_radius_px": 16,
@@ -102,6 +105,7 @@
     "max_identical_duration_run": 4,
     "allow_speed_ramps": false,
     "max_speed_ramp_ratio": 0.0,
+    "max_action_trope_repeats": 1,
     "prefer_static_frames": false,
     "wave_fast_burst_max": 4,
     "enable_blooper_stinger_default": false,
@@ -116,6 +120,7 @@
     "default_j_cut_sec": 0.7,
     "default_l_cut_sec": 0.6,
     "sfx_pack": "minimal_click",
+    "sfx_policy": "minimal_prestige",
     "music_genre_hint": "Minimalist neo-classical piano, warm strings, or downtempo acoustic jazz."
   }
 }

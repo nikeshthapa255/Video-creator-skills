@@ -64,7 +64,10 @@
       "split_2up_video",
       "bento_living_grid",
       "blurred_bg_pillarbox",
-      "split_diptych_pair"
+      "split_diptych_pair",
+      "cinema_split_top_bottom",
+      "dynamic_triptych_motion",
+      "pip_floating_story"
     ],
     "gutter_px": 6,
     "corner_radius_px": 0,
@@ -112,6 +115,7 @@
     "max_identical_duration_run": 4,
     "allow_speed_ramps": true,
     "max_speed_ramp_ratio": 0.20,
+    "max_action_trope_repeats": 2,
     "prefer_static_frames": false,
     "wave_fast_burst_max": 6,
     "enable_blooper_stinger_default": false,
@@ -126,6 +130,7 @@
     "default_j_cut_sec": 0.5,
     "default_l_cut_sec": 0.4,
     "sfx_pack": "whoosh_sub_riser",
+    "sfx_policy": "accented_opt_in",
     "music_genre_hint": "Driving electronic, melodic house, or high-energy indie rock with clear build and drop arcs."
   }
 }

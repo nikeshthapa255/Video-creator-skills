@@ -1,35 +1,41 @@
-# Trip Cinema Studio (v0.2.1)
+# Trip Cinema Studio (v0.3.0)
 
-An Antigravity plugin that turns a local folder, explicit file list, Google Drive folder, or Google Photos shared album of raw trip photos and **80%-video 4K clips** into a standalone **16:9 horizontal cinematic MP4** (or optional **9:16 vertical teaser**, `-14 LUFS`, `LRA=9`, no voiceover).
+An Antigravity plugin that turns a local folder, explicit file list, Google Drive folder, or Google Photos shared album of raw trip photos and **80%-video 4K clips** into a standalone **16:9 horizontal cinematic MP4** (or optional **9:16 vertical teaser**, `-14 LUFS`, `LRA=9`, `48 kHz`, `TP=-1.2`, no voiceover).
 
-## What changed in v0.2.1
+## What changed in v0.3.0
 
-- **Progressive-disclosure platform routing**: `skills/trip-cinema/SKILL.md` now opens with a routing table pointing agents to either `references/platform_linux.md` (Python + FFmpeg) or `references/platform_macos.md` (zero-dependency Apple-signed JXA) based on `uname -s`, keeping OS-specific commands out of the main runbook.
-- **HLG vs. PQ HDR color decode**: `render_trip.py` and `references/ffmpeg_recipes.md` separate 10-bit HLG smartphone footage (`arib-std-b67`) from PQ (`smpte2084`) so HLG clips decode into Rec.709 without PQ `npl=100` whitewash.
-- **Clean transitions, cached segment assembly, and portrait speed ramps**: `render_trip.py` suppresses colliding graphic card fades next to overlaps, replaces `fadewhite` and 1-frame `boxblur` pops, emits video-only `-an -frames:v` intermediates with probed `xfade` offsets, assembles cut-aligned segments (`-c copy`) with `--workers` and `--reuse-cache`, runs `vidstab` and `speed_profile` before portrait framing, and honors `rendered_card_path` on bespoke graphic cards.
-- **Collage `focal_anchor` framing and aspect-ratio lint**: `render_trip.py` applies `focal_anchor` (defaulting `fy=0.35` on human close-ups) across all multi-tile layouts and improves `polaroid_stack` framing; `lint_edl.py` flags slot-to-source aspect mismatches above `1.85x`.
-- **EDL-aware Linux QA and timestamped stop guard**: `render_trip.py --extract-qa --edl` generates `qa_video_alignment.jpg`, `qa_chapter_cards.jpg`, `qa_collages.jpg` (`960x540` cells), `qa_transitions.jpg` (3-frame overlap strips), and `qa_metrics.json` (`signalstats` luma/saturation + duration drift). `hooks/qa_stop_guard.sh` scans `./output/*.mp4` and `./work/*master*.mp4` dynamically and blocks stale `qa_passed.flag` files.
-- **Deterministic Gate 1 privacy exclusions**: `lint_edl.py --gates-state` enforces `excluded_ids`, `excluded_paths`, manifest `excluded_by_user`, and `forbidden_video_ranges` across shots, tiles, and J/L-cut/transition handles.
-- **Linux v0.2.1 tooling parity**: `generate_look_previews.py --style-ids` renders `1280x720` 4-Card Style-Pack Carousel PNGs from photo or video inputs using `styles/*.json`, plus reusable `agents/media-triage-worker.md` and `agents/bgm-scout.md` templates.
+- **Three progressive-disclosure sub-skills**: `skills/trip-cinema/SKILL.md` routes agents by phase to [trip-deep-discovery](./skills/trip-deep-discovery/SKILL.md) (Phase 1A/1B), [trip-modern-craft](./skills/trip-modern-craft/SKILL.md) (Gate 2B, Gate 3 bridges, Phase 4A collages), and [trip-plan-audit](./skills/trip-plan-audit/SKILL.md) (Phase 4B pre-render board and Phase 5 QA) alongside the Linux and macOS platform guides.
+- **Phase 1A deep discovery and Phase 1B 6-lens motif scouting**: `ingest_trip.py` adds Dual-POV `sync_clusters[]` (`<=20s` cross-camera or `<=90s` retake/upgrade), `--album-index` date reconciliation, and optional `--ocr-signboards` (`signboard_text`, `verified_altitude_m`). `sync_dual_pov.py` cross-correlates 8 kHz audio envelopes (`sync_offset_sec`, `peak_clink_sec`), `transcribe_clips.py` runs selective local Whisper (with `view_file` fallback) to capture `dialogue_segments[]` and `audio_hazards[]`, and 6 parallel [motif-scout.md](./agents/motif-scout.md) workers mine rituals, bookends, warm endings, cast/pet cameos, extracted 4K stills, and overlooked gems into `./work/motifs.json`.
+- **Modern borderless craft and Gate 2B cinema grades**: `dynamic_collages.py` renders 5 borderless living-bokeh templates (`ambient_editorial_diptych`, `ambient_bento_kinetic`, `pip_floating_story`, `cinema_split_top_bottom`, `dynamic_triptych_motion`). `generate_look_previews.py --grade-variants` offers 6 controlled-exposure looks (`YMIN < 30`, `YMAX <= 235`), and `render_trip.py` upgrades editorial cards with viewfinder brackets, eyebrow pills, asymmetric split cast cards, dark topo elevation maps, translucent Trip Wrapped glass tiles, dusk end credits, and an optional prismatic opening ident.
+- **Camelot harmonic BGM bridges and `sfx_policy` restraint**: `bgm_analyzer.py analyze` adds `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, and `instrumental_windows`, while `bgm_analyzer.py stitch-preview` renders 30s 48 kHz MP3 bridge auditions. Style Packs enforce `audio.sfx_policy` (`minimal_prestige` vs. `accented_opt_in`) and `pacing_rules.max_action_trope_repeats`.
+- **Phase 4B 6-persona pre-render plan review board**: Before Gate 4 and rendering (`~60-90s`, `$0` render cost), 6 specialized personas (`plan-storyteller`, `plan-music-director`, `plan-continuity-checker`, `plan-portrait-guardian`, `plan-motion-designer`, `plan-dialogue-auditor`) audit story arcs, 30s BGM bridges, chronology, portrait expressions, collage geometry, and 3 to 6s dialogue/closing clips.
+- **Fast 2-vCPU rendering and 4-persona post-render QA**: `render_trip.py` replaces stippled dissolves with smooth `fade`, uses bell-curve `light_leak` and `0.28s` `whip_pan_*`, caches `2560px` photo proxies and compiled 16-bit `33^3` `.cube` 3D LUTs, supports `--stop-after-seg N` resumable `.sha256` segments, and runs fast parallel `--extract-qa --edl` emitting `end_frame_luma`, `48 kHz`, LUFS/TP/LRA, and `audio_flags` into `qa_metrics.json`. Adding [review-audio-director.md](./agents/review-audio-director.md) completes the 4-persona JSON `qa_passed.flag` checked by `hooks/qa_stop_guard.sh`.
 
-## Core features
+## Production workflow (v0.3.0)
+
+```mermaid
+flowchart TD
+    P0["Phase 0: Preflight and input resolution"] --> P1A["Phase 1A: Video strips, Dual-POV sync, Whisper, OCR, Triage"]
+    P1A --> P1B["Phase 1B: 6-Lens Motif Scout swarm -> motifs.json"]
+    P1B --> G1["Gate 1: Approve chapters, motifs, VIPs, privacy bans"]
+    G1 --> G2["Gate 2: 4-Card Style Pack carousel (+ optional Gate 2B 6 cinema grades)"]
+    G2 --> G3["Gate 3: Camelot harmonic BGM + 30s stitch-preview bridges"]
+    G3 --> P4A["Phase 4A: EDL v2.0 + dynamic collages + lint_edl.py"]
+    P4A --> P4B["Phase 4B: 6-Persona Pre-Render Plan Review Board ($0 render cost)"]
+    P4B --> G4["Gate 4: Audited storyboard and cost cap approval"]
+    G4 --> P5["Phase 5: Cached 3D LUT render + telemetry QA + 4-Persona Sign-Off"]
+    P5 --> FLAG["Structured JSON qa_passed.flag -> Final 16:9 MP4 delivery"]
+```
+
+## Core capabilities
 
 - **7 Declarative Style Packs (`styles/*.json`)**: `cinema_doc`, `analog_scrapbook`, `wes_postcard`, `kinetic_montage`, `editorial_bento`, `super8_nostalgia`, and `sitcom_cast`.
-- **Video-First Stage 0 Timeline Strips (`1800x360`)**: Multi-frame upright strips with aligned 8 kHz mono RMS audio waveforms (`[SONIC POSTCARD]` peaks and `[WIND]` mute zones) and a 7-Tier Creation Date Waterfall (`Keys:CreationDate` -> EXIF -> QuickTime `mvhd` -> filename -> `mdls` -> sequence interpolation).
-- **4-Gate interactive workflow**:
-  1. **Gate 1 (Timeline strips, chapters, VIPs, privacy bans)**: Approve brackets, VIP faces, bloopers, `locked_by_user` pins, and `excluded_ids`/`forbidden_video_ranges`.
-  2. **Gate 2 (4-Card Style-Pack Carousel)**: Compare 4 composite `1280x720` Style Pack cards rendered from your real footage and toggle `trip_wrapped`, `cast_intro`, `blooper_title`, and a 30s `9:16` teaser.
-  3. **Gate 3 (BGM and pacing)**: Audition BPM-matched CC0 tracks, optional `lyria-3.5` previews (`$0.08`/track), or a local track with beat/energy analysis. No voiceover.
-  4. **Gate 4 (EDL v2.0 storyboard and cost cap)**: Inspect the linted shot plan and `$` cost cap (`$0` in local mode) before rendering.
-- **Safety and authenticity**:
-  - Read-only raw media (`hooks/raw_media_guard.sh` blocks destructive writes against original files).
-  - Zero generative I2V on `has_human_closeup: true` shots or tiles.
-  - Verified EXIF stats only on `trip_wrapped` cards (metrics below 30% coverage are omitted).
-- **Chunked multimodal QA and 3-persona `/swarm` review panel**: Audits 100% of video mid-frames, graphic cards, multi-tile collages, non-cut transitions, `qa_metrics.json`, end frames, and `<= 60s` chunks across `review-director`, `review-cinematographer`, and `review-family-member` before writing `qa_passed.flag`.
+- **Safety and authenticity**: Read-only raw media (`hooks/raw_media_guard.sh`), zero generative I2V on `has_human_closeup: true`, verified EXIF and OCR signboard stats only, deterministic Gate 1 privacy bans (`excluded_ids`, `excluded_paths`, `forbidden_video_ranges`), and portrait expression hygiene (`expression_flags`).
+- **Two execution stacks**: Linux/cross-platform Python + FFmpeg ([platform_linux.md](./skills/trip-cinema/references/platform_linux.md)) and zero-dependency Apple-signed macOS JXA ([platform_macos.md](./skills/trip-cinema/references/platform_macos.md)).
 
 ## Installation
 
-Install directly from GitHub using the Antigravity CLI:
+Install directly from GitHub with the Antigravity CLI:
 
 ```bash
 agy plugin install https://github.com/nikeshthapa255/Video-creator-skills
@@ -43,9 +49,9 @@ agy plugin install ./trip-cinema-studio
 
 ## Prerequisites
 
-- **Linux / cross-platform stack (`references/platform_linux.md`)**: `python3`, `ffmpeg` and `ffprobe` (with `zscale`/`tonemap`; `vidstab` recommended), Pillow, `exiftool`, and optional `node`/`npx` (for Remotion cards).
-- **Zero-dependency macOS native engine (`references/platform_macos.md`)**: Apple-signed `osascript -l JavaScript` (JXA + `AVFoundation`/`CoreImage`/`ImageIO`/`AppKit`/`Vision` + `/usr/bin/afconvert`) under `skills/trip-cinema/scripts/macos_native/`.
-- **Optional plugins**: `gdrive` (Google Drive download/upload) and `gemini-api` (`lyria-3.5` BGM previews and scenic I2V).
+- **Linux / cross-platform stack**: `python3`, `ffmpeg` and `ffprobe` (`zscale`/`tonemap`, optional `vidstab`), Pillow, `exiftool`, optional `faster-whisper` or `whisper` (for local dialogue transcription), and optional `node`/`npx` (for Remotion cards).
+- **macOS native stack**: Apple-signed `osascript -l JavaScript` (`AVFoundation`, `CoreImage`, `Vision`, `AppKit`, `/usr/bin/afconvert`), optionally paired with Python 3 for linting and enrichment.
+- **Optional plugins**: `gdrive` (Google Drive download/upload) and `gemini-api` (`lyria-3.5` BGM previews and approved non-human scenic I2V).
 
 Run preflight discovery at any time:
 
@@ -57,29 +63,45 @@ python3 skills/trip-cinema/scripts/preflight.py
 
 ```text
 trip-cinema-studio/
-├── plugin.json                      # v0.2.1 manifest
+├── plugin.json                         # v0.3.0 plugin manifest
 ├── hooks.json
 ├── hooks/
-│   ├── raw_media_guard.sh           # PreToolUse: protects raw media from destructive commands
-│   └── qa_stop_guard.sh             # Stop: verifies fresh qa_passed.flag against newest MP4
+│   ├── raw_media_guard.sh              # PreToolUse: protects raw media from writes
+│   └── qa_stop_guard.sh                # Stop: verifies 4-persona JSON qa_passed.flag + qa_metrics.json
 ├── rules/
-│   └── AGENTS.md                    # Always-on safety, 4-gate HITL, and disk-state rules
-├── agents/
-│   ├── trip-ingestor.md             # Stage 0 video timeline strips, 7-tier dates, Google Photos
-│   ├── media-triage-worker.md       # Parallel strip and photo-sheet saliency triage worker
-│   ├── bgm-scout.md                 # Candidate BGM scouting and beat_map.json analysis
-│   ├── trip-director.md             # Gate 2 Style Carousel, BGM sync, EDL v2.0 & lint_edl.py
-│   ├── trip-qa-critic.md            # Alignment, cards, collages, transitions, metrics & <=60s QA
-│   ├── review-director.md           # Stage 5 /swarm persona: story arc, pacing & bar sync
-│   ├── review-cinematographer.md    # Stage 5 /swarm persona: HDR color, framing & transitions
-│   └── review-family-member.md      # Stage 5 /swarm persona: warmth, inclusivity & privacy audit
-└── skills/trip-cinema/
-    ├── SKILL.md                     # Lean OS-agnostic runbook with platform routing table
-    ├── styles/                      # style_schema.json + 7 declarative Style Pack presets
-    ├── scripts/                     # Python/FFmpeg pipeline, EDL v2.0 linter, Style Carousel
-    │   └── macos_native/            # Zero-dependency macOS JXA engine + modular lib/*.js
-    ├── remotion_template/           # Style-aware ChapterTitle, TripRouteMap, TripWrappedCard
-    └── references/                  # platform_linux.md, platform_macos.md, edl_schema.json,
-                                     # ffmpeg_recipes.md, remotion_templates.md, bgm_sources.md
+│   └── AGENTS.md                       # Always-on safety, 4-gate HITL, Phase 4B, and QA rules
+├── agents/                             # 16 specialist and review personas
+│   ├── trip-ingestor.md                # Phase 1A/1B ingestion, Dual-POV sync, Whisper, OCR
+│   ├── media-triage-worker.md          # Parallel strip triage, expression_flags, action_trope
+│   ├── motif-scout.md                  # Phase 1B 6-lens discovery worker
+│   ├── bgm-scout.md                    # Gate 3 Camelot BGM scouting and 30s bridge previews
+│   ├── trip-director.md                # Gate 2/2B, Gate 3, Phase 4A EDL v2.0, Phase 4B lead
+│   ├── plan-storyteller.md             # Phase 4B: story arc, motifs, climax, warm ending
+│   ├── plan-music-director.md          # Phase 4B: Camelot codes, vocals, sfx_policy, bridge MP3s
+│   ├── plan-continuity-checker.md      # Phase 4B: chronology, OCR altitudes, wardrobe, subtitles
+│   ├── plan-portrait-guardian.md       # Phase 4B: expressions, EXIF cast cards, head-turn cap
+│   ├── plan-motion-designer.md         # Phase 4B: borderless collages, PiP, Dual-POV clink sync
+│   ├── plan-dialogue-auditor.md        # Phase 4B: listens to 3-6s dialogue, blooper, ending clips
+│   ├── trip-qa-critic.md               # Phase 5: visual sheets, qa_metrics.json, JSON flag
+│   ├── review-director.md              # Phase 5: story arc, motif payoffs, pacing, zero SFX
+│   ├── review-cinematographer.md       # Phase 5: 3D LUTs, HDR, dynamic collages, light leaks
+│   ├── review-family-member.md         # Phase 5: privacy bans, portrait dignity, cameo purity
+│   └── review-audio-director.md        # Phase 5: <=60s audio listening, bridges, 48 kHz / -14 LUFS
+└── skills/                             # 4 progressive-disclosure skills
+    ├── trip-cinema/
+    │   ├── SKILL.md                    # Main v0.3.0 runbook with routing table
+    │   ├── styles/                     # style_schema.json + 7 Style Packs (sfx_policy, trope caps)
+    │   ├── scripts/                    # ingest_trip.py, sync_dual_pov.py, transcribe_clips.py,
+    │   │   │                           # bgm_analyzer.py, generate_look_previews.py,
+    │   │   │                           # dynamic_collages.py, lint_edl.py, render_trip.py, preflight.py
+    │   │   └── macos_native/           # Zero-dependency macOS JXA engine + lib/*.js
+    │   ├── remotion_template/          # Style-aware ChapterTitle, TripRouteMap, TripWrappedCard
+    │   └── references/                 # platform_linux.md, platform_macos.md, edl_schema.json,
+    │                                   # ffmpeg_recipes.md, remotion_templates.md, bgm_sources.md
+    ├── trip-deep-discovery/
+    │   └── SKILL.md                    # Sub-skill #1: Phase 1A + Phase 1B deep discovery runbook
+    ├── trip-modern-craft/
+    │   └── SKILL.md                    # Sub-skill #2: Dynamic collages, cards, Gate 2B, bridges
+    └── trip-plan-audit/
+        └── SKILL.md                    # Sub-skill #3: Phase 4B 6-persona board + Phase 5 4-persona QA
 ```
-

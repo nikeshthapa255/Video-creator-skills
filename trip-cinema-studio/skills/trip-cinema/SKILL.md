@@ -3,86 +3,80 @@ name: trip-cinema
 description: >-
   Turn a local folder, file list, or Google Drive folder of raw trip photos and
   80%-video 4K clips into a finished 16:9 (or 9:16 teaser) styled cinematic MP4
-  (-14 LUFS, no voiceover) with 7 declarative Style Packs, Video-First Timeline
-  Strips, 4-gate interactive review, speed ramps, multi-video grids, 4-track
-  J/L-cut audio, and chunked multimodal QA.
+  (-14 LUFS, 48 kHz, no voiceover) with 7 declarative Style Packs, deep
+  discovery and 6-lens motif scouting, borderless dynamic collages, 6-persona
+  pre-render plan review, 4-gate interactive approval, and 4-persona multimodal QA.
 ---
 
-# Trip Cinema Studio runbook (v0.2.1)
+# Trip Cinema Studio runbook (v0.3.0)
 
-Produce a standalone 16:9 horizontal cinematic MP4 (1080p or 4K, `-14 LUFS`, `LRA=9`, no voiceover) or an optional 9:16 vertical teaser (`1080x1920`, `aspect_profile: "9:16"`) from raw trip media. Never modify raw media; keep all working files in `./work/`.
+Produce a standalone 16:9 horizontal cinematic MP4 (1080p or 4K, `-14 LUFS`, `LRA=9`, `48 kHz`, `TP=-1.2`, no voiceover) or an optional 9:16 vertical teaser (`1080x1920`, `aspect_profile: "9:16"`) from raw trip media. Never modify raw media; keep all working files in `./work/`.
 
-## Platform and reference routing (read before running)
+## Platform, sub-skill, and reference routing (read only what applies)
 
-Check the host OS (`uname -s`) and read **only the matching platform guide** before Phase 0. Load the other reference files only when you reach their phase.
+Check `uname -s` first and read only the matching platform guide before Phase 0. Load each sub-skill or reference file only when you reach its phase.
 
-| Condition or phase | Reference file |
+| Condition or phase | File to read |
 | :--- | :--- |
 | Linux host or cross-platform Python + FFmpeg stack | [references/platform_linux.md](./references/platform_linux.md) |
 | macOS host using zero-dependency Apple-signed JXA | [references/platform_macos.md](./references/platform_macos.md) |
+| Phase 1A and 1B deep discovery, Dual-POV sync, Whisper, OCR, 6-lens motifs | [../trip-deep-discovery/SKILL.md](../trip-deep-discovery/SKILL.md) |
+| Gate 2B cinema grades, Gate 3 harmonic bridges, Phase 4A dynamic collages | [../trip-modern-craft/SKILL.md](../trip-modern-craft/SKILL.md) |
+| Phase 4B 6-persona pre-render board and Phase 5 4-persona post-render QA | [../trip-plan-audit/SKILL.md](../trip-plan-audit/SKILL.md) |
 | Gate 3 BGM sourcing (CC0, Lyria 3.5, local track) | [references/bgm_sources.md](./references/bgm_sources.md) |
 | Authoring or checking `./work/edl.json` (EDL v2.0) | [references/edl_schema.json](./references/edl_schema.json) |
-| Custom FFmpeg filters (HLG vs. PQ HDR, vidstab, loudnorm) | [references/ffmpeg_recipes.md](./references/ffmpeg_recipes.md) |
+| Custom FFmpeg filters (HLG vs. PQ HDR, vidstab, 3D LUTs, loudnorm) | [references/ffmpeg_recipes.md](./references/ffmpeg_recipes.md) |
 
 ## Declarative style packs (`styles/*.json`)
 
-Every film uses one preset under `styles/<style_id>.json` (validated by `styles/style_schema.json`) controlling palette, typography, color grade, film textures, portrait/multi-video layouts, graphic cards, transition grammar, `max_consecutive_photos`, and audio ducking:
+Every film uses one preset under `styles/<style_id>.json` (validated by [styles/style_schema.json](./styles/style_schema.json)) setting palette, typography, grade, layouts, transitions, `max_consecutive_photos`, `pacing_rules.max_action_trope_repeats` (`1` or `2`), and `audio.sfx_policy`:
 
-| `style_id` | Look and layouts | Cadence and transitions | Best fit |
+| `style_id` | Look, layouts, and `sfx_policy` | Cadence and transitions | Best fit |
 | :--- | :--- | :--- | :--- |
-| `cinema_doc` | Natural cinema grade, gold serif chapter cards over blurred backdrops, dark topo route map with elevation sparkline. | 70-95 BPM; 2.0-5.5s holds, max 2 consecutive photos; J/L bridges, soft dissolves, sonic postcards. | Cultural journeys, mountain treks, heritage trips. |
-| `analog_scrapbook` | Warm kraft canvas, tilted Polaroids (`polaroid_stack`), 12fps stepped overlays, typewriter EXIF stamps. | 95-115 BPM; 1.5-3.5s holds, max 6 consecutive photos; paper wipes and shutter flashes. | City food crawls, friend getaways, photo-heavy trips. |
-| `wes_postcard` | Symmetrical pastel postcard frames, Futura Bold Roman-numeral cards, locked frames. | 110-130 BPM; 1.2-3.0s staccato cuts, max 4 consecutive photos; 90-degree whip-pans. | Rail journeys, hill stations, boutique hotels, architecture. |
-| `kinetic_montage` | High-contrast filmic grade, optional 2.39:1 matte, condensed `text_behind_subject` titles, 3-up vertical triptychs. | 120-145 BPM; 0.4-2.4s wave bursts, cubic speed ramps; whip-pans and zoom punches. | 80%-video treks, road trips, festivals, 30s `9:16` teasers. |
-| `editorial_bento` | Quiet-luxury linen canvas, `1px` hairlines, living 2/3/4-up `bento_living_grid`, micro EXIF badges. | 80-105 BPM; calm 2.8-4.8s holds, max 5 consecutive photos; architectural dissolves. | Design and culinary cities, honeymoons, photography trips. |
-| `super8_nostalgia` | Kodak warm highlights, lifted blacks, halation, rounded `super8_frame` overscan, gate weave, date stamp. | 85-110 BPM; 2.0-3.8s holds, 18fps overlay step; film burns and warm light leaks. | Beach holidays, family reunions, candid kids trips. |
-| `sitcom_cast` | Bright daylight tones, freeze-frame `cast_intro` nameplates, preserved laughter, post-credits `blooper_title` stinger. | 115-135 BPM; 1.1-2.6s lively montage; flash cuts and blooper outtakes. | Family vacations, friend-group holidays, road trips. |
+| `cinema_doc` | Natural cinema grade, viewfinder serif cards, dark topo route map; `minimal_prestige`. | 70-95 BPM; 2.0-5.5s holds, max 2 photos; J/L bridges, smooth fades, sonic postcards. | Cultural journeys, mountain treks, heritage trips. |
+| `analog_scrapbook` | Warm kraft canvas, tilted Polaroids (`polaroid_stack`), typewriter stamps; `accented_opt_in`. | 95-115 BPM; 1.5-3.5s holds, max 6 photos; paper wipes and shutter flashes. | City food crawls, friend getaways, photo-heavy trips. |
+| `wes_postcard` | Symmetrical pastel frames, Futura Bold Roman-numeral cards; `accented_opt_in`. | 110-130 BPM; 1.2-3.0s cuts, max 4 photos; crisp 0.28s whip-pans. | Rail journeys, hill stations, boutique hotels, architecture. |
+| `kinetic_montage` | High-contrast grade, optional 2.39:1 matte, `dynamic_triptych_motion`; `accented_opt_in`. | 120-145 BPM; 0.4-2.4s bursts, cubic speed ramps; 0.28s whip-pans and zoom punches. | 80%-video treks, road trips, festivals, 30s `9:16` teasers. |
+| `editorial_bento` | Quiet-luxury linen canvas, borderless `ambient_bento_kinetic`, EXIF pills; `minimal_prestige`. | 80-105 BPM; 2.8-4.8s holds, max 5 photos; smooth architectural fades. | Design and culinary cities, honeymoons, photography trips. |
+| `super8_nostalgia` | Warm highlights, lifted blacks, halation, `super8_frame`, date stamp; `minimal_prestige`. | 85-110 BPM; 2.0-3.8s holds; film burns and bell-curve light leaks. | Beach holidays, family reunions, candid kids trips. |
+| `sitcom_cast` | Bright daylight tones, asymmetric `cast_intro` cards, blooper stinger; `accented_opt_in`. | 115-135 BPM; 1.1-2.6s montage; flash cuts and preserved laughter. | Family vacations, friend-group holidays, road trips. |
 
 ## Phase 0: Preflight and input resolution
 
-1. Run tool discovery per your platform reference (`platform_linux.md` or `platform_macos.md`).
-2. Resolve the media source: local folder, file list, Google Drive folder (`gdrive` plugin into `./work/raw_drive/`), or Google Photos shared album (`=d`/`=dv` originals into `./work/raw_gphotos/` with `./work/album_index.json` timestamps).
-3. Ask the user for their budget mode: `$0` local-only (deterministic motion, grids, and speed ramps) or Hybrid (adds optional `gemini-omni-1.2-flash` I2V only on user-approved non-human scenic hero stills).
+1. Run tool discovery per your platform guide (`platform_linux.md` or `platform_macos.md`).
+2. Resolve the media source: local folder, file list, Google Drive folder (`gdrive` plugin into `./work/raw_drive/`), or Google Photos shared album (`=d`/`=dv` originals into `./work/raw_gphotos/` plus `./work/album_index.json`).
+3. Confirm budget mode: `$0` local-only (deterministic motion, dynamic collages, speed ramps) or Hybrid (adds optional `gemini-omni-1.2-flash` I2V only on user-approved non-human scenic hero stills).
 
-## Phase 1: Video timeline strips and Gate 1
+## Phase 1: Deep discovery (1A), 6-lens motifs (1B), and Gate 1
 
-1. Generate `./work/manifest.json` (or `manifest_v2.json`), `1800x360` Multi-Frame Video Timeline Strips with aligned 8 kHz mono RMS audio waveforms (`./work/clip_strips/`), and upright `3x3` photo contact sheets using the 7-Tier Creation Date Waterfall. Never upload raw 4K clips to a VLM.
-2. Triage strips in parallel (15 to 20 strips per worker via `agents/media-triage-worker.md`) to propose golden `[in_sec, out_sec]` brackets (`2.0-5.0s`), `[60fps SLOW-MO]` (`fps >= 50`), `[SONIC POSTCARD]` peaks, `[SHAKE]` salvage cuts (`1.2-1.6s`), `[WIND]` mutes, `has_human_closeup`, `focal_anchor`, and optional `blooper: true` clips.
-3. Present the **Gate 1 artifact** (`UserFacing: true`, `RequestFeedback: true`) with chronological/GPS chapters, unverified dates, shortlisted video strips and photo sheets, recurring faces for VIP selection (with optional `cast_intro` nicknames/roles), borderline rejects, and privacy exclusion prompts.
-4. Wait for user approval. Persist `locked_by_user: true`, shifted `[in, out]` brackets, VIP metadata, `blooper: true`, and all **Gate 1 privacy exclusions** (`excluded_by_user: true` in manifest, plus `excluded_ids`, `excluded_paths`, and `forbidden_video_ranges` in `./work/gates_state.json`).
+Follow [../trip-deep-discovery/SKILL.md](../trip-deep-discovery/SKILL.md):
 
-## Phase 2: Gate 2 style-pack carousel
+1. **Phase 1A**: Run `ingest_trip.py --video-strips` (with optional `--album-index` and `--ocr-signboards`) to build `1800x360` strips, photo sheets, Dual-POV `sync_clusters[]`, and verified signboard altitudes. Run `sync_dual_pov.py` for clink offsets and `transcribe_clips.py` for selective local Whisper dialogue and `audio_hazards[]` (`director_cue`, `scold_or_shout`, `unit_mismatch`).
+2. **Parallel triage**: Spawn [media-triage-worker.md](../../agents/media-triage-worker.md) batches (15 to 20 strips each) to capture golden `[in_sec, out_sec]` brackets, `has_human_closeup`, `focal_anchor`, `expression_flags`, and `action_trope` tags.
+3. **Phase 1B**: Spawn the 6-lens [motif-scout.md](../../agents/motif-scout.md) swarm (`rituals_toasts`, `callbacks_bookends`, `best_ending`, `cast_pets_cameos`, `video_frame_stills`, `unused_golden_gems`) and merge into `./work/motifs.json`.
+4. **Gate 1 artifact** (`UserFacing: true`, `RequestFeedback: true`): Present chapters, unverified dates, shortlisted strips/sheets, Dual-POV pairings, dialogue highlights, motifs, VIP faces, and privacy exclusion prompts. Wait for approval, then persist `locked_by_user`, `excluded_by_user`, brackets, and `excluded_ids`/`excluded_paths`/`forbidden_video_ranges` to `./work/manifest.json` and `./work/gates_state.json`.
 
-1. Select the 4 best-fit Style Packs for the trip's video/photo ratio, setting, and cast size. Render four `1280x720` composite Style Preview Cards from real hero and portrait media (decoded upright in Rec.709 per your platform guide):
-   - Left 60%: graded hero with that pack's title styling and matte.
-   - Right 40%: real portraits rendered in the pack's `default_portrait_layout`.
-   - Footer 56px: palette swatches, style name, target BPM range, and transition signature.
-2. Present the **Gate 2 artifact** (`UserFacing: true`, `RequestFeedback: true`) with the 4 cards and toggles for `trip_wrapped`, `cast_intro`, post-credits `blooper_title`, and an optional 30s `9:16` teaser.
-3. Wait for selection and save `style_id`, optional `look_id` override, portrait layout, and story toggles to `./work/gates_state.json`.
+## Phase 2: Gate 2 style-pack carousel and optional Gate 2B cinema grades
 
-## Phase 3: Music selection and Gate 3
+1. Pick the 4 best-fit Style Packs and render four `1280x720` Style Preview Cards from real hero and portrait media (decoded upright in Rec.709).
+2. Present the **Gate 2 artifact** (`UserFacing: true`, `RequestFeedback: true`) with the 4 cards and toggles for `trip_wrapped`, `cast_intro`, `blooper_title`, and a 30s `9:16` teaser.
+3. **Optional Gate 2B**: If the user wants custom cinema grading beyond the Style Pack default, run `generate_look_previews.py --grade-variants` per [../trip-modern-craft/SKILL.md](../trip-modern-craft/SKILL.md) to compare 6 controlled-exposure looks (`YMIN < 30`, `YMAX <= 235`). Save selections to `./work/gates_state.json`.
 
-1. Gather 3 to 4 candidate tracks matching the active Style Pack's `target_bpm_label` and `music_genre_hint` (`references/bgm_sources.md` or `agents/bgm-scout.md`): CC0/open-source, optional `lyria-3.5` previews (`$0.08`/track), or a user-supplied local audio file.
-2. Analyze the selected track into `./work/beat_map.json` (BPM, downbeats, RMS energy drops).
-3. Present the **Gate 3 BGM picker artifact** (`UserFacing: true`, `RequestFeedback: true`) with auditionable previews, BPM, drops, and pacing curve. No voiceover. Wait for approval.
+## Phase 3: Harmonic music selection and Gate 3
 
-## Phase 4: EDL v2.0 storyboard, lint, and Gate 4
+1. Gather 3 to 4 candidates matching `target_bpm_label` and `music_genre_hint` via [bgm-scout.md](../../agents/bgm-scout.md) or [references/bgm_sources.md](./references/bgm_sources.md).
+2. Run `bgm_analyzer.py analyze` to get BPM, downbeats, `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, and `instrumental_windows`. For multi-track cuts, verify Camelot compatibility and render a 30s 48 kHz bridge preview with `bgm_analyzer.py stitch-preview`.
+3. Present the **Gate 3 BGM picker artifact** (`UserFacing: true`, `RequestFeedback: true`) with auditionable previews and bridge MP3s. No voiceover. Wait for approval.
 
-1. Author `./work/edl.json` conforming to `references/edl_schema.json` (`"version": "2.0"` and `"style_id"`):
-   - **Wave pacing and beat sync**: match shot velocity to music energy; alternate fast bursts (max 4 to 6 cuts of `0.4-1.5s`) with breathing holds (`3.0-5.5s`) and 3-shot micro-stories (`Wide -> Medium -> Close-Up`). Snap cuts to bar/half-bar beats.
-   - **Speed ramps (`speed_profile`)**: apply `cubic_ramp` or slow-mo (`rate < 0.85`) only to `>=50fps` footage with real motion, capped at `<=10-20%` of video shots. Never speed-ramp dialogue, laughter (`sonic_postcard: true`), emotional faces, or 24/30fps clips. Mute audio above `1.3x`. Required source span: `S_req = v_hi*d1 + ((v_hi + v_lo)/2)*d2 + v_lo*d3 + ((v_lo + v_hi)/2)*d4 + v_hi*d5`.
-   - **Multi-video grids and framing (`layout`, `tiles[]`, `focal_anchor`)**: match source aspect ratio to slot geometry (`<=1.85x` mismatch; never drop portrait clips into 4-up landscape Bento slots or landscape clips into narrow triptychs) and set `focal_anchor` on every `has_human_closeup: true` tile.
-   - **Transitions (`transition_out`)**: pick from the Style Pack's allowed transitions (`cut`, `dissolve`, `whip_pan_*`, `light_leak`, `film_burn`, `flash_cut`, `zoom_punch`, `paper_wipe`). Keep `>=0.4s` outgoing tail and incoming head handles on adjacent videos.
-   - **4-track audio (`audio`)**: add `j_cut_sec` / `l_cut_sec` (`0.4-1.5s`, respecting handles and `forbidden_video_ranges`), include 2 to 4 `sonic_postcard: true` pockets (`duck_db: -13` to `-15`), and mute wind-hazard clips (`mute: true`).
-   - **Graphic cards (`media_type: "graphic"`)**: use `chapter_title` (blurred `backdrop_path`, never flat black), `route_map` (with `elevation_profile`), `trip_wrapped` (verified EXIF only, omit `<30%` coverage), `cast_intro`, `text_behind_subject`, and `blooper_title`. Set optional `rendered_card_path` to pass through any bespoke pre-rendered PNG/MP4 card directly.
-   - **Human face safety**: never use generative I2V on `has_human_closeup: true` shots or tiles.
-2. Run deterministic EDL validation with `--gates-state ./work/gates_state.json` (per your platform guide) and fix every error before presenting Gate 4.
-3. Present the **Gate 4 storyboard and cost artifact** (`UserFacing: true`, `RequestFeedback: true`) with the shot-by-shot summary and exact cost cap (`$0` in local mode). Wait for explicit approval.
+## Phase 4: EDL v2.0 craft (4A), 6-persona pre-render board (4B), and Gate 4
 
-## Phase 5: Render, multimodal QA, and 3-persona review
+1. **Phase 4A**: Author `./work/edl.json` per [references/edl_schema.json](./references/edl_schema.json) and [../trip-modern-craft/SKILL.md](../trip-modern-craft/SKILL.md): wave pacing, beat sync, `>=50fps` speed ramps (`<=10-20%` of videos), 5 borderless `dynamic_layout` templates (`ambient_editorial_diptych`, `ambient_bento_kinetic`, `pip_floating_story`, `cinema_split_top_bottom`, `dynamic_triptych_motion`), prestige editorial cards, 4-track J/L audio inside `instrumental_windows`, `sfx_policy` restraint, `max_action_trope_repeats` cap, and zero I2V on `has_human_closeup: true`.
+2. **Deterministic lint**: Run `lint_edl.py --edl ./work/edl.json --manifest ./work/manifest.json --beat-map ./work/beat_map.json --gates-state ./work/gates_state.json` and fix every error.
+3. **Phase 4B (before Gate 4 and render)**: Follow [../trip-plan-audit/SKILL.md](../trip-plan-audit/SKILL.md). Render 30s BGM stitch MP3s and 3 to 6s clips for every `sonic_postcard`, `blooper`, and closing shot, then spawn all 6 pre-render `plan-*.md` personas in parallel. Resolve every `REVISE` diff and re-lint.
+4. **Gate 4 artifact** (`UserFacing: true`, `RequestFeedback: true`): Present the audited shot plan, motif payoffs, and exact cost cap (`$0` in local mode). Wait for approval.
 
-1. Render the master MP4 using your platform guide (`platform_linux.md` with `--workers` and `--reuse-cache`, or `platform_macos.md` with 5 to 6 shot cut-aligned batches and `--mux-segments`).
-2. Extract QA artifacts with `--edl ./work/edl.json` (per your platform guide).
-3. Inspect 100% of `./work/qa/qa_video_alignment.jpg`, `./work/qa/qa_chapter_cards.jpg`, `./work/qa/qa_collages.jpg`, `./work/qa/qa_transitions.jpg`, `./work/qa/qa_metrics.json`, `./work/qa/qa_sheet_*.jpg`, `./work/qa/end_frame_check.jpg`, and every `<=60s` chunk with `read_file`. Check upright orientation, HLG/PQ Rec.709 skin tones and black levels (`YMIN < 34`), collage framing, smooth transitions without whiteouts or dark dips, card legibility, duration drift (`<=250ms`), and A/V sync.
-4. Spawn the 3-persona review panel (`agents/review-director.md`, `agents/review-cinematographer.md`, and `agents/review-family-member.md`) to audit story pacing, visual craft/telemetry, and Gate 1 privacy exclusions (`./work/gates_state.json`).
-5. Resolve every `REVISE` note, re-render and re-extract QA media if you edited the cut, and write `./work/qa_passed.flag` only after all three personas return `PASS` (the stop hook blocks delivery whenever `qa_passed.flag` is missing or older than the newest rendered MP4).
+## Phase 5: Cached render, telemetry QA, and 4-persona sign-off
+
+1. Render the master MP4 per your platform guide (`render_trip.py` with `--workers`, `--reuse-cache`, optional `--stop-after-seg N`, `2560px` photo proxies, and compiled 3D LUTs; or macOS JXA batches).
+2. Run `--extract-qa --edl` and follow [../trip-plan-audit/SKILL.md](../trip-plan-audit/SKILL.md) to inspect 100% of QA sheets, collages, transitions, `qa_metrics.json` (`flagged_count == 0`, `drift_flag != true`, `audio_sample_rate_hz == 48000`, `integrated_lufs`, `true_peak_dbtp`, `end_frame_luma`, `audio_flags`), and every `<=60s` chunk via `view_file`.
+3. Spawn all 4 post-render review personas (`review-director`, `review-cinematographer`, `review-family-member`, `review-audio-director`) in parallel. Resolve all `REVISE` notes, re-render with `--reuse-cache`, and write the structured JSON `./work/qa_passed.flag` only when all four verdicts equal `"PASS"`.

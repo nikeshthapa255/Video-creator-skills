@@ -18,7 +18,7 @@
     "accent": "#D4AF37",
     "accent_secondary": "#7A9E9F",
     "border": "#2E333D",
-    "swatches": ["#0F1115", "#D4AF37", "#F5F2EB", "#7A9E9F", "#3A404D"]
+    "swatches": ["#0F1115", "#D4AF37", "#F5F2EB", "#7A9E9F", "#E50914"]
   },
   "typography": {
     "display_font": "Baskerville-SemiBold",
@@ -33,28 +33,28 @@
     "meta_letter_spacing": 0.22
   },
   "color_grade": {
-    "look_id": "warm_film",
+    "look_id": "kodak_2383_free_solo_controlled",
     "coreimage": {
-      "contrast": 1.06,
-      "saturation": 1.06,
-      "brightness": 0.01,
-      "temperature_target": 5800,
-      "tint_target": 6,
+      "contrast": 1.07,
+      "saturation": 1.05,
+      "brightness": -0.02,
+      "temperature_target": 5850,
+      "tint_target": 4,
       "sepia_intensity": 0.0,
-      "exposure_ev": 0.05,
-      "fade_blacks": 0.02
+      "exposure_ev": -0.15,
+      "fade_blacks": 0.01
     },
-    "ffmpeg_vf": "eq=contrast=1.06:saturation=1.06:gamma=1.02,colorbalance=rs=0.05:gs=0.02:bs=-0.05:rm=0.03:bm=-0.03"
+    "ffmpeg_vf": "curves=master='0/0.008 0.14/0.114 0.35/0.334 0.65/0.634 0.85/0.830 1/0.955':red='0/0.006 0.25/0.242 0.55/0.550 0.82/0.818 1/0.962':green='0/0.008 0.25/0.246 0.55/0.546 0.82/0.810 1/0.960':blue='0/0.015 0.22/0.226 0.55/0.534 0.82/0.790 1/0.948':interp=pchip,colorbalance=rs=-0.022:gs=0.008:bs=0.028:rm=0.012:gm=0.002:bm=-0.012:rh=0.016:gh=0.005:bh=-0.016:pl=1,selectivecolor=greens='0.12 -0.02 -0.06 0.06':reds='-0.03 0.02 0.04 0.02':blues='0.06 0.02 -0.04 0.04':correction_method=relative,vibrance=intensity=0.08:rbal=1.04:gbal=0.98:bbal=1.02,vignette=angle=PI/12"
   },
   "textures": {
-    "grain_amount": 0.14,
-    "vignette_intensity": 0.55,
+    "grain_amount": 0.10,
+    "vignette_intensity": 0.45,
     "vignette_radius": 1.6,
     "gate_weave_px": 0.0,
     "overlay_fps_step": 0,
     "letterbox_ratio": 0,
     "frame_style": "editorial_clean",
-    "halation_amount": 0.08
+    "halation_amount": 0.06
   },
   "layouts": {
     "default_portrait_layout": "split_diptych_pair",
@@ -64,7 +64,12 @@
       "blurred_bg_pillarbox",
       "split_2up_video",
       "triptych_3up_video",
-      "bento_living_grid"
+      "bento_living_grid",
+      "ambient_editorial_diptych",
+      "ambient_bento_kinetic",
+      "pip_floating_story",
+      "cinema_split_top_bottom",
+      "dynamic_triptych_motion"
     ],
     "gutter_px": 10,
     "corner_radius_px": 0,
@@ -88,9 +93,9 @@
   "transitions": {
     "default_in_chapter": "cut",
     "default_between_chapters": "dissolve",
-    "allowed": ["cut", "dissolve", "light_leak", "zoom_punch"],
+    "allowed": ["cut", "dissolve", "light_leak", "whip_pan_left", "whip_pan_right"],
     "default_duration_sec": 0.5,
-    "signature_label": "J/L Bridges + Soft Dissolves"
+    "signature_label": "J/L Bridges + Soft Dissolves + Cold-Open Whip Cuts"
   },
   "pacing_rules": {
     "target_bpm_min": 70,
@@ -102,6 +107,7 @@
     "max_identical_duration_run": 4,
     "allow_speed_ramps": true,
     "max_speed_ramp_ratio": 0.12,
+    "max_action_trope_repeats": 1,
     "prefer_static_frames": false,
     "wave_fast_burst_max": 4,
     "enable_blooper_stinger_default": false,
@@ -116,6 +122,7 @@
     "default_j_cut_sec": 0.8,
     "default_l_cut_sec": 0.7,
     "sfx_pack": "ambient_foley",
+    "sfx_policy": "minimal_prestige",
     "music_genre_hint": "Minimalist ambient cello, acoustic strings, or cinematic piano leaving room for environmental sound."
   }
 }

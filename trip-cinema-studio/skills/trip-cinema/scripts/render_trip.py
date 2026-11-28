@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Deterministic FFmpeg master renderer and QA extractor for trip-cinema-studio (v0.2.1).
+"""Deterministic FFmpeg master renderer and QA extractor for trip-cinema-studio (v0.3.0).
 
 Implements cross-platform Linux / FFmpeg production parity:
   - Declarative Style Pack loading from `styles/<style_id>.json`
     (`color_grade.ffmpeg_vf`, `textures.grain_amount`, `audio.duck_bgm_db`, palette/typography)
+  - 16-bit 33^3 `.cube` 3D LUT compilation (`./work/luts/`) + 2560px upright photo proxies
+    (`./work/photo_proxies_2x/`) for fast 2-vCPU cloud rendering
+  - 5 Borderless Modern Dynamic Collage templates (`dynamic_collages.py`) with living bokeh,
+    glass-rimmed cards, frosted milestone pills, and Dual-POV split with luminous clink bloom
   - Separate HLG (`arib-std-b67`) vs. PQ (`smpte2084`) HDR-to-SDR Rec.709 decode
     (never applying PQ `npl=100` Mobius tonemapping to HLG smartphone clips)
   - Video-only (`-an -frames:v`) shot intermediates, probed `xfade` offsets,
-    cut-aligned segment assembly (`-c copy` concat), `--workers N` parallel rendering,
-    and `--reuse-cache` content-hash caching
-  - Clean `xfade` transitions (`dissolve`, `smoothleft`/`smoothright`/`smoothup`/`smoothdown`,
-    `wipeleft`, warm `light_leak`/`film_burn`, `zoomin`) with auto-fade collision guard
-  - Portrait & framed video pipeline running HDR decode -> `vidstab` -> `speed_profile`
-    BEFORE `single`, `blurred_bg_pillarbox`, or `super8_frame` framing
-  - `focal_anchor`-aware collage tile crops + balanced `4:5`/`4:3` `polaroid_stack` framing
-  - `media_type == "graphic"` support including bespoke `rendered_card_path` passthrough
+    resumable cut-aligned segment caching (`.sha256` sidecars + `--stop-after-seg N`),
+    `--workers N` parallel rendering, and `--reuse-cache` content-hash caching
+  - Clean optical `xfade` transitions (`fade`, `0.28s` `smoothleft`/`smoothright`/`smoothup`/
+    `smoothdown`, `wipeleft`, smooth optical bell-curve `light_leak`/`film_burn`)
+  - Prestige editorial Pillow graphic cards (4-corner crimson viewfinder brackets, gold pills,
+    asymmetric 50/50 cast cards, translucent gold-topped stat tiles)
   - 4-track (`NAT_A`, `NAT_B`, `BGM`, `SFX`) `adelay` + `amix` frame-locked audio
-    with J/L-cut overlaps, smooth `sonic_postcard` BGM ducking, and two-pass `-14 LUFS` mastering
-  - EDL-aware `--extract-qa --edl` generating `qa_video_alignment.jpg`, `qa_chapter_cards.jpg`,
-    `qa_collages.jpg`, `qa_transitions.jpg`, `qa_metrics.json`, `qa_sheet_*.jpg`, and `<=60s` chunks
+    with J/L-cut overlaps, smooth `sonic_postcard` BGM ducking, and two-pass `-14 LUFS`
+    `TP=-1.2` `-ar 48000 -ac 2` mastering
+  - Fast parallel EDL-aware `--extract-qa --edl` generating all QA contact sheets, `<=60s`
+    chunks, and broadcast-grade `qa_metrics.json` (luma, sample rate, LUFS, True Peak, LRA)
 """
 
 from __future__ import annotations
@@ -31,13 +34,16 @@ import math
 import os
 import re
 import statistics
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 
-RENDERER_VERSION = "0.2.1-t1t5"
+RENDERER_VERSION = "0.3.0"
 
 HLG_TO_SDR_ZSCALE = (
     "zscale=pin=bt2020:min=bt2020nc:p=bt709:m=bt709:r=tv,"
@@ -102,29 +108,59 @@ DEFAULT_STYLE_PACK: dict[str, Any] = {
 }
 
 # Maps EDL v2.0 transition names -> (ffmpeg xfade transition, default duration sec, post-fx tag)
+# Always map dissolves/flashes/leaks to optical "fade" (NEVER FFmpeg "dissolve" which pixel-stipples).
 XFADE_TRANSITIONS: dict[str, tuple[str, float, str | None]] = {
-    "dissolve": ("dissolve", 0.45, None),
-    "xfade_dissolve": ("dissolve", 0.45, None),
-    "whip_pan_left": ("smoothleft", 0.36, None),
-    "whip_pan_right": ("smoothright", 0.36, None),
-    "whip_pan_up": ("smoothup", 0.36, None),
-    "whip_pan_down": ("smoothdown", 0.36, None),
-    "flash_cut": ("dissolve", 0.18, None),
+    "dissolve": ("fade", 0.45, None),
+    "xfade_dissolve": ("fade", 0.45, None),
+    "whip_pan_left": ("smoothleft", 0.28, None),
+    "whip_pan_right": ("smoothright", 0.28, None),
+    "whip_pan_up": ("smoothup", 0.28, None),
+    "whip_pan_down": ("smoothdown", 0.28, None),
+    "flash_cut": ("fade", 0.18, None),
     "paper_wipe": ("wipeleft", 0.38, None),
-    "light_leak": ("dissolve", 0.45, "warm_burn"),
-    "film_burn": ("dissolve", 0.45, "warm_burn"),
-    "zoom_punch": ("zoomin", 0.32, None),
+    "light_leak": ("fade", 0.45, "warm_burn"),
+    "film_burn": ("fade", 0.45, "warm_burn"),
+    "zoom_punch": ("smoothup", 0.28, None),
 }
 
 VIDEO_CARD_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
 IMAGE_CARD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
+DYNAMIC_COLLAGE_LAYOUTS = {
+    "ambient_editorial_diptych",
+    "ambient_bento_kinetic",
+    "pip_floating_story",
+    "cinema_split_top_bottom",
+    "dynamic_triptych_motion",
+}
 MULTI_TILE_LAYOUTS = {
     "split_2up_video",
     "triptych_3up_video",
     "bento_living_grid",
     "polaroid_stack",
     "split_diptych_pair",
+    *DYNAMIC_COLLAGE_LAYOUTS,
 }
+
+# Per-pixel color filter names safe to bake into a 16-bit 33^3 .cube 3D LUT
+_LUT_SAFE_COLOR_FILTERS = {
+    "eq",
+    "curves",
+    "colorbalance",
+    "selectivecolor",
+    "vibrance",
+    "hue",
+    "colortemperature",
+    "colorchannelmixer",
+    "lutrgb",
+    "lutyuv",
+    "lut",
+    "lut3d",
+    "exposure",
+    "colorlevels",
+    "colorcorrect",
+    "monochrome",
+}
+_SPATIAL_TAIL_FILTERS = {"vignette", "unsharp"}
 
 
 def _run(cmd: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
@@ -135,7 +171,7 @@ def _probe_filters() -> set[str]:
     proc = _run(["ffmpeg", "-hide_banner", "-filters"], timeout=10)
     return set(
         re.findall(
-            r"\b(zscale|tonemap|signalstats|vidstabdetect|vidstabtransform|acrossfade|loudnorm|xfade|boxblur|adelay|amix)\b",
+            r"\b(zscale|tonemap|signalstats|vidstabdetect|vidstabtransform|acrossfade|loudnorm|xfade|boxblur|adelay|amix|lut3d|ebur128)\b",
             proc.stdout or "",
         )
     )
@@ -144,6 +180,7 @@ def _probe_filters() -> set[str]:
 def _probe_video_info(path: Path, dry_run: bool = False) -> dict[str, Any]:
     default_info: dict[str, Any] = {
         "has_audio": True if dry_run else False,
+        "audio_sample_rate_hz": 48000 if dry_run else None,
         "is_hdr": False,
         "color_transfer": "",
         "color_primaries": "",
@@ -163,7 +200,14 @@ def _probe_video_info(path: Path, dry_run: bool = False) -> dict[str, Any]:
     data = json.loads(proc.stdout)
     streams = data.get("streams", [])
     v = next((s for s in streams if s.get("codec_type") == "video"), {})
-    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    has_audio = a is not None
+    sr_hz: int | None = None
+    if a is not None and a.get("sample_rate"):
+        try:
+            sr_hz = int(float(a["sample_rate"]))
+        except (TypeError, ValueError):
+            sr_hz = None
     transfer = (v.get("color_transfer") or "").lower()
     primaries = (v.get("color_primaries") or "").lower()
     if transfer == "arib-std-b67":
@@ -195,6 +239,7 @@ def _probe_video_info(path: Path, dry_run: bool = False) -> dict[str, Any]:
 
     return {
         "has_audio": has_audio,
+        "audio_sample_rate_hz": sr_hz,
         "is_hdr": color_profile in {"HDR_HLG", "HDR_PQ"},
         "color_transfer": transfer,
         "color_primaries": primaries,
@@ -353,6 +398,241 @@ def _resolve_grade_and_grain(
     else:
         grain_vf = ""
     return look_id, look_vf, grain_vf
+
+
+def _ensure_photo_proxy(
+    src_path: Path | str,
+    proxy_dir: Path | None,
+    max_dim: int = 2560,
+    dry_run: bool = False,
+) -> Path:
+    """Create/return a cached upright max_dim px proxy in proxy_dir when source photo exceeds max_dim."""
+    src = Path(str(src_path)).expanduser()
+    if proxy_dir is None or dry_run or not src.is_file():
+        return src
+    try:
+        from PIL import Image, ImageOps  # type: ignore
+    except ImportError:
+        return src
+
+    try:
+        st = src.stat()
+        cache_tag = hashlib.sha256(
+            f"{src.resolve()}|{st.st_mtime_ns}|{st.st_size}|{max_dim}".encode("utf-8")
+        ).hexdigest()[:16]
+        proxy_dir.mkdir(parents=True, exist_ok=True)
+        cand_jpg = proxy_dir / f"{src.stem}_{cache_tag}.jpg"
+        cand_png = proxy_dir / f"{src.stem}_{cache_tag}.png"
+        if cand_jpg.is_file() and cand_jpg.stat().st_size > 0:
+            return cand_jpg
+        if cand_png.is_file() and cand_png.stat().st_size > 0:
+            return cand_png
+
+        with Image.open(src) as im:
+            im_up = ImageOps.exif_transpose(im)
+            if max(im_up.width, im_up.height) <= max_dim:
+                return src
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            has_alpha = im_up.mode in {"RGBA", "LA"} or (im_up.mode == "P" and "transparency" in im_up.info)
+            if has_alpha:
+                out_im = im_up.convert("RGBA")
+                out_im.thumbnail((max_dim, max_dim), resample)
+                tmp_p = proxy_dir / f".tmp_{os.getpid()}_{threading.get_ident()}_{cache_tag}.png"
+                out_im.save(tmp_p, format="PNG")
+                os.replace(tmp_p, cand_png)
+                return cand_png
+            out_im = im_up.convert("RGB")
+            out_im.thumbnail((max_dim, max_dim), resample)
+            tmp_p = proxy_dir / f".tmp_{os.getpid()}_{threading.get_ident()}_{cache_tag}.jpg"
+            out_im.save(tmp_p, format="JPEG", quality=95, subsampling=0)
+            os.replace(tmp_p, cand_jpg)
+            return cand_jpg
+    except Exception:  # noqa: BLE001
+        return src
+
+
+def _split_vf_filters(vf: str) -> list[str]:
+    """Split a linear FFmpeg -vf chain on top-level commas while respecting quotes and parentheses."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    depth = 0
+    escaped = False
+    for ch in vf:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+        elif not in_sq and not in_dq:
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")" and depth > 0:
+                depth -= 1
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_color_and_spatial_vf(look_vf: str) -> tuple[str, str]:
+    """Partition look_vf into (per_pixel_color_prefix, trailing_spatial_suffix) for 3D LUT compilation."""
+    if not look_vf or not look_vf.strip():
+        return "", ""
+    segs = _split_vf_filters(look_vf)
+    color_segs: list[str] = []
+    spatial_segs: list[str] = []
+    in_tail = False
+    for seg in segs:
+        fname = seg.split("=", 1)[0].strip().lower()
+        if not in_tail and fname in _LUT_SAFE_COLOR_FILTERS:
+            color_segs.append(seg)
+        elif fname in _SPATIAL_TAIL_FILTERS:
+            in_tail = True
+            spatial_segs.append(seg)
+        else:
+            # Unknown or interleaved spatial filter: abort LUT rewrite to preserve exact semantics
+            return "", look_vf
+    if not color_segs:
+        return "", look_vf
+    return ",".join(color_segs), ",".join(spatial_segs)
+
+
+def _escape_filter_path(path: Path) -> str:
+    s = str(path.resolve())
+    return s.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+def _compile_vf_to_cube_lut(
+    look_vf: str,
+    lut_path: Path,
+    avail_filters: set[str],
+    dry_run: bool = False,
+) -> tuple[str, Path | None]:
+    """Compile per-pixel color ops in look_vf to a cached 16-bit 33^3 .cube LUT + lut3d filter.
+
+    Preserves trailing spatial filters (e.g. `vignette`, `unsharp`) after `lut3d`.
+    Returns `(effective_look_vf, cube_path_or_none)`.
+    """
+    if not look_vf or not look_vf.strip() or "lut3d" not in avail_filters:
+        return look_vf, None
+
+    color_vf, spatial_vf = _split_color_and_spatial_vf(look_vf)
+    if not color_vf:
+        return look_vf, None
+
+    # Already a single lut3d filter? Nothing to compile.
+    color_segs = _split_vf_filters(color_vf)
+    if len(color_segs) == 1 and color_segs[0].split("=", 1)[0].strip().lower() == "lut3d":
+        return look_vf, None
+
+    if lut_path.suffix.lower() == ".cube":
+        cube_file = lut_path
+    else:
+        lut_hash = hashlib.sha256(color_vf.encode("utf-8")).hexdigest()[:12]
+        cube_file = lut_path / f"grade_33_{lut_hash}.cube"
+
+    lut_expr = f"lut3d=file='{_escape_filter_path(cube_file)}':interp=trilinear"
+    compiled_vf = f"{lut_expr},{spatial_vf}" if spatial_vf else lut_expr
+
+    if dry_run:
+        return compiled_vf, cube_file
+
+    if cube_file.is_file() and cube_file.stat().st_size > 1000:
+        return compiled_vf, cube_file
+
+    cube_file.parent.mkdir(parents=True, exist_ok=True)
+    n = 33
+    buf = bytearray(n * n * n * 6)
+    off = 0
+    for b_i in range(n):
+        bv = int(round(b_i * 65535 / (n - 1)))
+        for g_i in range(n):
+            gv = int(round(g_i * 65535 / (n - 1)))
+            for r_i in range(n):
+                rv = int(round(r_i * 65535 / (n - 1)))
+                struct.pack_into("<HHH", buf, off, rv, gv, bv)
+                off += 6
+
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb48le",
+            "-s",
+            f"{n * n}x{n}",
+            "-i",
+            "pipe:0",
+            "-vf",
+            f"{color_vf},format=rgb48le",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb48le",
+            "pipe:1",
+        ],
+        input=bytes(buf),
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0 or len(proc.stdout) != len(buf):
+        return look_vf, None
+
+    lines = [
+        'TITLE "Trip Cinema Studio 33x33x33 16-bit LUT"',
+        f"LUT_3D_SIZE {n}",
+        "DOMAIN_MIN 0.0 0.0 0.0",
+        "DOMAIN_MAX 1.0 1.0 1.0",
+    ]
+    out_raw = proc.stdout
+    for i in range(0, len(out_raw), 6):
+        rv, gv, bv = struct.unpack_from("<HHH", out_raw, i)
+        lines.append(f"{rv / 65535.0:.6f} {gv / 65535.0:.6f} {bv / 65535.0:.6f}")
+
+    tmp_cube = cube_file.parent / f".tmp_{os.getpid()}_{cube_file.name}"
+    tmp_cube.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_cube, cube_file)
+    return compiled_vf, cube_file
+
+
+def _load_dynamic_collages() -> Any:
+    """Import sibling dynamic_collages.py reliably regardless of current working directory."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import dynamic_collages  # type: ignore
+
+    return dynamic_collages
 
 
 def _parse_focal_anchor(raw: Any, default_y: float = 0.5) -> tuple[float, float]:
@@ -566,12 +846,15 @@ def _render_ken_burns_shot(
     look_vf: str,
     grain_vf: str,
     style_pack: dict[str, Any],
+    proxy_dir: Path | None = None,
+    dry_run: bool = False,
 ) -> list[str]:
     """Build 2x-supersampled zoompan Ken Burns command anchored to `focal_anchor` (video-only)."""
     dur = _shot_output_duration(shot)
     frames = max(2, int(round(dur * fps)))
     is_human = bool(shot.get("has_human_closeup", False))
     fx, fy = _parse_focal_anchor(shot.get("focal_anchor"), default_y=0.35 if is_human else 0.5)
+    eff_src = _ensure_photo_proxy(shot["source_path"], proxy_dir=proxy_dir, dry_run=dry_run)
 
     super_w = width * 2
     super_h = height * 2
@@ -604,7 +887,7 @@ def _render_ken_burns_shot(
         f"{tail_vf}"
     )
     return [
-        "ffmpeg", "-y", "-loop", "1", "-i", shot["source_path"],
+        "ffmpeg", "-y", "-loop", "1", "-i", str(eff_src),
         "-vf", vf,
         "-an", "-r", str(fps), "-frames:v", str(frames),
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
@@ -625,6 +908,7 @@ def _render_multi_tile_shot(
     style_pack: dict[str, Any],
     avail_filters: set[str],
     dry_run: bool,
+    proxy_dir: Path | None = None,
 ) -> list[str]:
     """Render synchronized 2-up, 3-up triptych, Living Bento, or Polaroid grids via hstack/vstack (video-only)."""
     dur = _shot_output_duration(shot)
@@ -673,20 +957,24 @@ def _render_multi_tile_shot(
     def _tile_input_and_pre(idx: int, tile: dict[str, Any], tw: int, th: int, extra_pad: str = "") -> str:
         t_src = Path(tile["source_path"])
         t_mt = str(tile.get("media_type", "video")).lower()
-        t_in = float(tile.get("in_sec", 0.0))
+        t_in = float(tile.get("render_in_sec", tile.get("in_sec", 0.0)))
+        t_speed = max(0.2, min(8.0, float(tile.get("speed", 1.0))))
         if t_mt == "photo":
-            inputs.extend(["-loop", "1", "-t", f"{dur + 0.25:.4f}", "-i", str(t_src)])
+            eff_src = _ensure_photo_proxy(t_src, proxy_dir=proxy_dir, dry_run=dry_run)
+            inputs.extend(["-loop", "1", "-t", f"{dur + 0.25:.4f}", "-i", str(eff_src)])
             hdr_prefix = ""
+            pts_expr = "PTS-STARTPTS"
         else:
-            inputs.extend(["-ss", f"{t_in:.4f}", "-t", f"{dur + 0.25:.4f}", "-i", str(t_src)])
+            inputs.extend(["-ss", f"{t_in:.4f}", "-t", f"{dur * t_speed + 0.35:.4f}", "-i", str(t_src)])
             info = _probe_video_info(t_src, dry_run=dry_run)
             hdr_chain = _hdr_to_sdr_vf(info, avail_filters, shot_hint=tile)
             hdr_prefix = f"{hdr_chain}," if hdr_chain else ""
+            pts_expr = f"(PTS-STARTPTS)/{t_speed:.6f}" if abs(t_speed - 1.0) > 1e-3 else "PTS-STARTPTS"
 
         t_human = bool(tile.get("has_human_closeup", False))
         crop_vf = _crop_vf_with_anchor(tw, th, tile.get("focal_anchor"), has_human_closeup=t_human)
         lbl = f"[t{idx}]"
-        chain = f"[{idx}:v]{hdr_prefix}{crop_vf},setsar=1,fps={fps},setpts=PTS-STARTPTS"
+        chain = f"[{idx}:v]{hdr_prefix}{crop_vf},setsar=1,setpts={pts_expr},fps={fps}"
         if extra_pad:
             chain += f",{extra_pad}"
         chain += lbl
@@ -847,6 +1135,7 @@ def _render_portrait_or_framed_shot(
     style_pack: dict[str, Any],
     avail_filters: set[str],
     dry_run: bool,
+    proxy_dir: Path | None = None,
 ) -> list[str]:
     """Render single portrait (`blurred_bg_pillarbox`) or `super8_frame` still photo clip (video-only)."""
     dur = _shot_output_duration(shot)
@@ -861,6 +1150,8 @@ def _render_portrait_or_framed_shot(
         hdr_chain = _hdr_to_sdr_vf(info, avail_filters, shot_hint=shot)
         if hdr_chain:
             pre_parts.append(hdr_chain)
+    else:
+        src = _ensure_photo_proxy(src, proxy_dir=proxy_dir, dry_run=dry_run)
     pre_parts.extend([f"fps={fps}", "setpts=PTS-STARTPTS"])
     fc_parts = [f"[0:v]{','.join(pre_parts)}[vtimed]"]
     fc_parts.extend(_build_layout_stage_fc("[vtimed]", layout, width, height, shot, style_pack, tail_vf))
@@ -1008,6 +1299,7 @@ def _render_card_png_pillow(
     width: int,
     height: int,
     style_pack: dict[str, Any],
+    proxy_dir: Path | None = None,
 ) -> bool:
     """Render a styled graphic card PNG with Pillow when installed."""
     try:
@@ -1023,61 +1315,125 @@ def _render_card_png_pillow(
     accent2_rgb = _hex_to_rgb(pal.get("accent_secondary", "#7A9E9F"))
     text_rgb = _hex_to_rgb(pal.get("text_primary", "#F5F2EB"))
     muted_rgb = _hex_to_rgb(pal.get("text_secondary", "#B9B2A3"))
+    crimson_rgb = (229, 9, 20)  # #E50914 prestige cinema accent
+
+    style_id = str(style_pack.get("style_id") or "").lower()
+    card_variant = str(cards_cfg.get("chapter_card_variant") or "").lower()
+    is_prestige = style_id == "cinema_doc" or card_variant == "editorial_gold_serif"
 
     gtype = str(shot.get("graphic_type") or shot.get("overlay") or "chapter_title").lower()
     backdrop_raw = shot.get("backdrop_path")
     has_backdrop = bool(backdrop_raw and Path(str(backdrop_raw)).expanduser().is_file())
+    scale_x = width / 1920.0
+    scale_y = height / 1080.0
 
     canvas = Image.new("RGBA", (width, height), (*bg_rgb, 255))
 
-    def _fit_cover(path_str: str, tw: int, th: int) -> Any:
+    def _fit_cover(path_str: str, tw: int, th: int, fx: float = 0.5, fy: float = 0.5) -> Any:
         resample = getattr(Image, "Resampling", Image).LANCZOS
-        with Image.open(Path(path_str).expanduser()) as im:
+        eff = _ensure_photo_proxy(path_str, proxy_dir=proxy_dir, dry_run=False)
+        with Image.open(eff) as im:
             im = ImageOps.exif_transpose(im).convert("RGBA")
-            return ImageOps.fit(im, (tw, th), method=resample)
+            return ImageOps.fit(im, (tw, th), method=resample, centering=(fx, fy))
 
-    if has_backdrop and backdrop_raw:
+    if has_backdrop and backdrop_raw and not (is_prestige and gtype == "cast_intro"):
         try:
             bg_img = _fit_cover(str(backdrop_raw), width, height)
-            blur_rad = max(8.0, float(cards_cfg.get("backdrop_blur_sigma", 20.0)))
-            bg_img = bg_img.filter(ImageFilter.GaussianBlur(radius=blur_rad))
-            dim_alpha = int(max(95, min(200, float(cards_cfg.get("backdrop_dim_alpha", 0.48)) * 255 + 24)))
+            blur_rad = max(8.0, float(cards_cfg.get("backdrop_blur_sigma", 22.0)))
+            # Fast silky quarter-res blur
+            small = bg_img.resize((max(160, width // 4), max(90, height // 4)), getattr(Image, "Resampling", Image).BILINEAR)
+            small = small.filter(ImageFilter.GaussianBlur(radius=blur_rad / 4.0))
+            bg_img = small.resize((width, height), getattr(Image, "Resampling", Image).BILINEAR)
+            base_dim = float(cards_cfg.get("backdrop_dim_alpha", 0.48))
+            dim_alpha = int(max(110, min(215, (base_dim + (0.16 if is_prestige else 0.0)) * 255 + 24)))
             scrim = Image.new("RGBA", (width, height), (10, 11, 15, dim_alpha))
             canvas = Image.alpha_composite(bg_img, scrim)
             text_rgb = (247, 244, 238)
-            muted_rgb = (224, 218, 208)
+            muted_rgb = (206, 200, 190)
         except Exception:  # noqa: BLE001
             has_backdrop = False
 
-    def _load_font(size: int, serif: bool = False) -> Any:
-        candidates = (
-            [
+    def _load_font(size: int, serif: bool = False, italic: bool = False) -> Any:
+        sz = max(10, int(round(size * scale_y)))
+        if serif and italic:
+            candidates = [
+                "/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeSerifItalic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            ]
+        elif serif:
+            candidates = [
                 "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
                 "/System/Library/Fonts/Supplemental/Baskerville.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeSerifBold.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
             ]
-            if serif
-            else [
+        else:
+            candidates = [
                 "/System/Library/Fonts/HelveticaNeue.ttc",
                 "/System/Library/Fonts/SFNS.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             ]
-        )
         for fp in candidates:
             if Path(fp).is_file():
                 try:
-                    return ImageFont.truetype(fp, size)
+                    return ImageFont.truetype(fp, sz)
                 except OSError:
                     continue
         return ImageFont.load_default()
 
     draw = ImageDraw.Draw(canvas)
-    inset = 48
-    draw.rectangle(
-        [inset, inset, width - inset, height - inset],
-        outline=(*accent_rgb, 96),
-        width=2,
-    )
+    inset = int(round(44 * scale_y))
+
+    def _measure_tracked(text: str, font: Any, tracking: float) -> tuple[float, float]:
+        if not text:
+            return 0.0, 0.0
+        total_w = 0.0
+        max_h = 0.0
+        for i, ch in enumerate(text):
+            bb = draw.textbbox((0, 0), ch, font=font)
+            total_w += max(2.0, float(bb[2] - bb[0]))
+            if i < len(text) - 1:
+                total_w += tracking
+            max_h = max(max_h, float(bb[3] - bb[1]))
+        return total_w, max_h
+
+    def _draw_tracked(x: float, y: float, text: str, font: Any, fill: tuple[int, int, int, int], tracking: float) -> None:
+        cx = x
+        for ch in text:
+            draw.text((cx, y), ch, font=font, fill=fill)
+            bb = draw.textbbox((0, 0), ch, font=font)
+            cx += max(2.0, float(bb[2] - bb[0])) + tracking
+
+    def _draw_viewfinder_brackets() -> None:
+        arm = max(14, int(round(28 * scale_y)))
+        thick = max(2, int(round(2 * scale_y)))
+        col = (*crimson_rgb, 198)
+        x0, y0, x1, y1 = inset, inset, width - inset, height - inset
+        # Ultra-subtle hairline frame
+        draw.rectangle([x0, y0, x1, y1], outline=(245, 242, 235, 22), width=1)
+        # 4 corner cinema viewfinder L-brackets
+        draw.line([(x0, y0), (x0 + arm, y0)], fill=col, width=thick)
+        draw.line([(x0, y0), (x0, y0 + arm)], fill=col, width=thick)
+        draw.line([(x1 - arm, y0), (x1, y0)], fill=col, width=thick)
+        draw.line([(x1, y0), (x1, y0 + arm)], fill=col, width=thick)
+        draw.line([(x0, y1), (x0 + arm, y1)], fill=col, width=thick)
+        draw.line([(x0, y1 - arm), (x0, y1)], fill=col, width=thick)
+        draw.line([(x1 - arm, y1), (x1, y1)], fill=col, width=thick)
+        draw.line([(x1, y1 - arm), (x1, y1)], fill=col, width=thick)
+
+    if is_prestige:
+        if gtype != "cast_intro":
+            _draw_viewfinder_brackets()
+    else:
+        draw.rectangle(
+            [inset, inset, width - inset, height - inset],
+            outline=(*accent_rgb, 96),
+            width=2,
+        )
 
     def _center_text(y: float, text: str, font: Any, fill: tuple[int, int, int, int]) -> None:
         bbox = draw.textbbox((0, 0), text, font=font)
@@ -1089,7 +1445,7 @@ def _render_card_png_pillow(
         canvas = hero.copy()
         draw = ImageDraw.Draw(canvas)
         title_str = str(shot.get("title") or "ADVENTURE").upper()
-        f_big = _load_font(int(height * 0.16), serif=False)
+        f_big = _load_font(int(1080 * 0.16), serif=False)
         _center_text(height * 0.28, title_str, f_big, (*text_rgb, 235))
         mask_raw = shot.get("mask_path")
         if mask_raw and Path(str(mask_raw)).expanduser().is_file():
@@ -1102,17 +1458,21 @@ def _render_card_png_pillow(
                 pass
     elif gtype == "route_map":
         wps = shot.get("waypoints") or []
-        f_eye = _load_font(20, serif=False)
+        f_eye = _load_font(18, serif=False)
         f_title = _load_font(48, serif=True)
         f_lbl = _load_font(22, serif=False)
         f_mono = _load_font(16, serif=False)
-        draw.text((88, 70), str(shot.get("eyebrow") or "ROUTE OVERVIEW").upper(), font=f_eye, fill=(*accent_rgb, 240))
-        draw.text((88, 102), str(shot.get("title") or "Trip Route"), font=f_title, fill=(*text_rgb, 250))
+        if is_prestige:
+            draw.rectangle([int(84 * scale_x), int(68 * scale_y), int(88 * scale_x), int(90 * scale_y)], fill=(*crimson_rgb, 240))
+            _draw_tracked(102 * scale_x, 68 * scale_y, str(shot.get("eyebrow") or "EXPEDITION ROUTE").upper(), f_eye, (*accent_rgb, 240), 2.5 * scale_x)
+        else:
+            draw.text((88 * scale_x, 70 * scale_y), str(shot.get("eyebrow") or "ROUTE OVERVIEW").upper(), font=f_eye, fill=(*accent_rgb, 240))
+        draw.text((88 * scale_x, 102 * scale_y), str(shot.get("title") or "Trip Route"), font=f_title, fill=(*text_rgb, 250))
 
-        # Subtle grid
-        for gx in range(160, width, 160):
+        # Subtle topographic grid
+        for gx in range(int(160 * scale_x), width, max(40, int(160 * scale_x))):
             draw.line([(gx, inset), (gx, height - inset)], fill=(*accent_rgb, 24), width=1)
-        for gy in range(135, height, 135):
+        for gy in range(int(135 * scale_y), height, max(40, int(135 * scale_y))):
             draw.line([(inset, gy), (width - inset, gy)], fill=(*accent_rgb, 24), width=1)
 
         ep_cfg = shot.get("elevation_profile")
@@ -1124,9 +1484,9 @@ def _render_card_png_pillow(
         else:
             elev_pts = [w for w in wps if isinstance(w.get("elevation_m"), (int, float))]
         has_elev = len(elev_pts) >= 2
-        map_top = 190
-        map_bottom = height - 290 if has_elev else height - 150
-        map_pad_x = 260
+        map_top = int(190 * scale_y)
+        map_bottom = height - int((290 if has_elev else 150) * scale_y)
+        map_pad_x = int(260 * scale_x)
 
         if wps:
             lats = [float(w["lat"]) for w in wps]
@@ -1143,7 +1503,7 @@ def _render_card_png_pillow(
                 py = map_bottom - yn * (map_bottom - map_top)
                 pts.append((px, py, w))
             if len(pts) >= 2:
-                draw.line([(p[0], p[1]) for p in pts], fill=(*accent_rgb, 235), width=5)
+                draw.line([(p[0], p[1]) for p in pts], fill=(*accent_rgb, 235), width=max(3, int(5 * scale_y)))
             for px, py, w in pts:
                 draw.ellipse([px - 11, py - 11, px + 11, py + 11], fill=(*accent_rgb, 90))
                 draw.ellipse([px - 6, py - 6, px + 6, py + 6], fill=(*text_rgb, 255), outline=(*accent_rgb, 255), width=2)
@@ -1153,14 +1513,14 @@ def _render_card_png_pillow(
                 draw.text((px + 16, py - 12), lbl, font=f_lbl, fill=(*text_rgb, 245))
 
         if has_elev:
-            ex0, ey0, ex1, ey1 = 110, height - 245, width - 110, height - 74
-            draw.rectangle([ex0, ey0, ex1, ey1], fill=(*surface_rgb, 215), outline=(*accent_rgb, 95), width=2)
+            ex0, ey0, ex1, ey1 = int(110 * scale_x), height - int(245 * scale_y), width - int(110 * scale_x), height - int(74 * scale_y)
+            draw.rounded_rectangle([ex0, ey0, ex1, ey1], radius=8, fill=(*surface_rgb, 215), outline=(*accent_rgb, 95), width=2)
             draw.text((ex0 + 24, ey0 + 14), "ELEVATION PROFILE", font=f_mono, fill=(*accent_rgb, 240))
             vals = [float(w["elevation_m"]) for w in elev_pts]
             emin, emax = min(vals), max(vals)
             espan = max(1.0, emax - emin)
             draw.text(
-                (ex1 - 240, ey0 + 14),
+                (ex1 - int(250 * scale_x), ey0 + 14),
                 f"MIN {int(round(emin))}m  /  PEAK {int(round(emax))}m",
                 font=f_mono,
                 fill=(*muted_rgb, 230),
@@ -1177,77 +1537,217 @@ def _render_card_png_pillow(
                 draw.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(*text_rgb, 255), outline=(*accent_rgb, 255), width=2)
                 draw.text((cx - 32, pb + 8), str(w.get("label") or "")[:18], font=f_mono, fill=(*muted_rgb, 220))
     elif gtype == "trip_wrapped":
-        f_eye = _load_font(20, serif=False)
-        f_title = _load_font(54, serif=True)
-        f_lbl = _load_font(18, serif=False)
-        f_val = _load_font(62, serif=True)
-        f_unit = _load_font(22, serif=False)
-        draw.text((112, 86), str(shot.get("eyebrow") or "TRIP WRAPPED").upper(), font=f_eye, fill=(*accent_rgb, 245))
-        draw.text((112, 118), str(shot.get("title") or "Journey in Numbers"), font=f_title, fill=(*text_rgb, 250))
-        draw.line([(112, 196), (width - 112, 196)], fill=(*accent_rgb, 110), width=2)
+        f_eye = _load_font(18, serif=False)
+        f_title = _load_font(56, serif=True)
+        f_lbl = _load_font(17, serif=False)
+        f_val = _load_font(60, serif=True)
+        f_unit = _load_font(20, serif=False)
+        pad_l = int(112 * scale_x)
+        if is_prestige:
+            draw.rectangle([pad_l, int(82 * scale_y), pad_l + max(3, int(4 * scale_x)), int(104 * scale_y)], fill=(*crimson_rgb, 240))
+            _draw_tracked(pad_l + int(16 * scale_x), 82 * scale_y, str(shot.get("eyebrow") or "EXPEDITION TELEMETRY").upper(), f_eye, (*accent_rgb, 245), 2.5 * scale_x)
+            draw.text((pad_l, int(116 * scale_y)), str(shot.get("title") or "By The Numbers"), font=f_title, fill=(*text_rgb, 255))
+            if shot.get("date_label") or shot.get("subtitle"):
+                dt_str = str(shot.get("date_label") or shot.get("subtitle")).upper()
+                dtw, _ = _measure_tracked(dt_str, f_eye, 2.0 * scale_x)
+                _draw_tracked(width - pad_l - dtw, 144 * scale_y, dt_str, f_eye, (*muted_rgb, 215), 2.0 * scale_x)
+        else:
+            draw.text((pad_l, int(86 * scale_y)), str(shot.get("eyebrow") or "TRIP WRAPPED").upper(), font=f_eye, fill=(*accent_rgb, 245))
+            draw.text((pad_l, int(118 * scale_y)), str(shot.get("title") or "Journey in Numbers"), font=f_title, fill=(*text_rgb, 250))
+            draw.line([(pad_l, int(196 * scale_y)), (width - pad_l, int(196 * scale_y))], fill=(*accent_rgb, 110), width=2)
 
         raw_stats = shot.get("stats") or []
         stats = [s for s in raw_stats if s.get("coverage_pct") is None or float(s["coverage_pct"]) >= 30.0][:6]
         cols = 2 if len(stats) <= 4 else 3
         rows = max(1, math.ceil(max(1, len(stats)) / cols))
-        gap = 28
-        grid_w = width - 224
-        grid_h = height - 320
+        gap = int(28 * scale_x)
+        grid_w = width - 2 * pad_l
+        grid_h = height - int(320 * scale_y)
         cw = (grid_w - gap * (cols - 1)) // cols
-        ch = min(280, (grid_h - gap * (rows - 1)) // rows)
-        start_y = 236 + max(0, (grid_h - (rows * ch + gap * (rows - 1))) // 2)
+        ch = min(int(275 * scale_y), (grid_h - gap * (rows - 1)) // rows)
+        start_y = int(230 * scale_y) + max(0, (grid_h - (rows * ch + gap * (rows - 1))) // 2)
         for idx, st in enumerate(stats):
             r, c = divmod(idx, cols)
-            x0 = 112 + c * (cw + gap)
+            x0 = pad_l + c * (cw + gap)
             y0 = start_y + r * (ch + gap)
-            tint = accent_rgb if idx % 2 == 0 else accent2_rgb
-            draw.rectangle([x0, y0, x0 + cw, y0 + ch], fill=(*surface_rgb, 215), outline=(*accent_rgb, 85), width=2)
-            draw.rectangle([x0, y0, x0 + cw, y0 + 6], fill=(*tint, 240))
-            draw.text((x0 + 28, y0 + 28), str(st.get("label") or "").upper(), font=f_lbl, fill=(*muted_rgb, 235))
-            val_str = str(st.get("value", ""))
-            unit_str = str(st.get("unit") or "")
-            draw.text((x0 + 28, y0 + 78), val_str, font=f_val, fill=(*text_rgb, 255))
-            if unit_str:
-                draw.text((x0 + 28, y0 + 160), unit_str, font=f_unit, fill=(*tint, 240))
+            if is_prestige:
+                # Translucent obsidian glass tile with crisp gold top accent hairline
+                tile_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+                td = ImageDraw.Draw(tile_layer)
+                td.rounded_rectangle(
+                    [0, 0, cw - 1, ch - 1],
+                    radius=max(6, int(10 * scale_y)),
+                    fill=(13, 16, 22, 206),
+                    outline=(245, 242, 235, 32),
+                    width=1,
+                )
+                td.rectangle([max(8, int(10 * scale_x)), 0, cw - max(8, int(10 * scale_x)), max(2, int(3 * scale_y))], fill=(*accent_rgb, 235))
+                canvas.alpha_composite(tile_layer, dest=(x0, y0))
+                draw = ImageDraw.Draw(canvas)
+                _draw_tracked(x0 + int(28 * scale_x), y0 + int(28 * scale_y), str(st.get("label") or "").upper(), f_lbl, (*accent_rgb, 215), 1.8 * scale_x)
+                val_str = str(st.get("value", ""))
+                unit_str = str(st.get("unit") or "")
+                draw.text((x0 + int(28 * scale_x), y0 + int(74 * scale_y)), val_str, font=f_val, fill=(*text_rgb, 255))
+                if unit_str:
+                    draw.text((x0 + int(28 * scale_x), y0 + ch - int(52 * scale_y)), unit_str, font=f_unit, fill=(*muted_rgb, 210))
+            else:
+                tint = accent_rgb if idx % 2 == 0 else accent2_rgb
+                draw.rectangle([x0, y0, x0 + cw, y0 + ch], fill=(*surface_rgb, 215), outline=(*accent_rgb, 85), width=2)
+                draw.rectangle([x0, y0, x0 + cw, y0 + 6], fill=(*tint, 240))
+                draw.text((x0 + 28, y0 + 28), str(st.get("label") or "").upper(), font=f_lbl, fill=(*muted_rgb, 235))
+                val_str = str(st.get("value", ""))
+                unit_str = str(st.get("unit") or "")
+                draw.text((x0 + 28, y0 + 78), val_str, font=f_val, fill=(*text_rgb, 255))
+                if unit_str:
+                    draw.text((x0 + 28, y0 + 160), unit_str, font=f_unit, fill=(*tint, 240))
     elif gtype == "cast_intro":
         cm = shot.get("cast_member") or {}
         name = str(cm.get("name") or shot.get("title") or "Traveler")
-        nickname = str(cm.get("nickname") or shot.get("eyebrow") or "MEET THE CREW")
+        nickname = str(cm.get("nickname") or shot.get("eyebrow") or ("FEATURING" if is_prestige else "MEET THE CREW"))
         role = str(cm.get("role") or shot.get("subtitle") or "")
-        if shot.get("source_path") and Path(str(shot["source_path"])).expanduser().is_file():
-            try:
-                p_w, p_h = 560, 680
-                portrait = _fit_cover(str(shot["source_path"]), p_w, p_h)
-                frame_box = Image.new("RGBA", (p_w + 40, p_h + 100), (250, 247, 242, 255))
-                frame_box.paste(portrait, (20, 20))
-                canvas.alpha_composite(frame_box, (180, (height - (p_h + 100)) // 2))
-            except Exception:  # noqa: BLE001
-                pass
-        f_eye = _load_font(24, serif=False)
-        f_name = _load_font(76, serif=True)
-        f_role = _load_font(30, serif=False)
-        tx = 860
-        draw.text((tx, height * 0.36), nickname.upper(), font=f_eye, fill=(*accent_rgb, 245))
-        draw.text((tx, height * 0.42), name, font=f_name, fill=(*text_rgb, 255))
-        draw.line([(tx, height * 0.54), (tx + 220, height * 0.54)], fill=(*accent_rgb, 220), width=3)
-        if role:
-            draw.text((tx, height * 0.57), role, font=f_role, fill=(*muted_rgb, 235))
+        portrait_path = shot.get("source_path") or shot.get("backdrop_path")
+        has_portrait = bool(portrait_path and Path(str(portrait_path)).expanduser().is_file())
+        cast_style = str(cards_cfg.get("cast_intro_style") or "").lower()
+
+        if is_prestige and cast_style != "polaroid_frame":
+            # Asymmetric 50/50 Netflix editorial split: deep obsidian left + gold-framed portrait right
+            split_x = int(width * 0.51)
+            canvas = Image.new("RGBA", (width, height), (14, 16, 21, 255))
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle([0, 0, split_x, height], fill=(12, 13, 18, 255))
+            draw.line([(split_x, 0), (split_x, height)], fill=(255, 255, 255, 18), width=1)
+
+            if has_portrait and portrait_path:
+                try:
+                    right_w = width - split_x
+                    margin_x = int(58 * scale_x)
+                    margin_y = int(58 * scale_y)
+                    p_w = max(120, right_w - 2 * margin_x)
+                    p_h = max(160, height - 2 * margin_y)
+                    fx, fy = _parse_focal_anchor(shot.get("focal_anchor"), default_y=0.35)
+                    portrait = _fit_cover(str(portrait_path), p_w, p_h, fx=fx, fy=fy)
+                    px = split_x + (right_w - p_w) // 2
+                    py = (height - p_h) // 2
+                    canvas.alpha_composite(portrait, dest=(px, py))
+                    draw = ImageDraw.Draw(canvas)
+                    draw.rectangle(
+                        [px - 2, py - 2, px + p_w + 2, py + p_h + 2],
+                        outline=(*accent_rgb, 185),
+                        width=max(2, int(round(2.5 * scale_y))),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            # Left typography block with crimson vertical accent bar
+            tx = int(136 * scale_x)
+            bar_x = int(104 * scale_x)
+            top_y = int(height * 0.34)
+            bar_h = int(260 * scale_y)
+            draw.rectangle([bar_x, top_y, bar_x + max(3, int(3 * scale_x)), top_y + bar_h], fill=(*crimson_rgb, 235))
+
+            f_eye = _load_font(20, serif=False)
+            f_name = _load_font(78 if len(name) <= 14 else 60, serif=True)
+            f_role = _load_font(30, serif=True, italic=True)
+            f_meta = _load_font(18, serif=False)
+
+            _draw_tracked(tx, top_y + int(4 * scale_y), nickname.upper(), f_eye, (*crimson_rgb, 240), 3.2 * scale_x)
+            draw.text((tx, top_y + int(44 * scale_y)), name, font=f_name, fill=(*text_rgb, 255))
+            if role:
+                draw.text((tx, top_y + int(148 * scale_y)), role, font=f_role, fill=(222, 217, 206, 238))
+            sub_meta = str(shot.get("date_label") or shot.get("coordinates_label") or shot.get("caption") or "").strip()
+            if sub_meta:
+                draw.text((tx, top_y + int(202 * scale_y)), sub_meta, font=f_meta, fill=(*muted_rgb, 185))
+            footer = str(shot.get("footer_label") or shot.get("chapter_id") or "").replace("_", " ").upper()
+            if footer:
+                f_foot = _load_font(13, serif=False)
+                _draw_tracked(tx, height - int(72 * scale_y), footer, f_foot, (*muted_rgb, 130), 2.8 * scale_x)
+        else:
+            if has_portrait and portrait_path:
+                try:
+                    p_w, p_h = int(560 * scale_x), int(680 * scale_y)
+                    portrait = _fit_cover(str(portrait_path), p_w, p_h, fx=0.5, fy=0.35)
+                    frame_box = Image.new("RGBA", (p_w + 40, p_h + 100), (250, 247, 242, 255))
+                    frame_box.paste(portrait, (20, 20))
+                    canvas.alpha_composite(frame_box, (int(180 * scale_x), (height - (p_h + 100)) // 2))
+                except Exception:  # noqa: BLE001
+                    pass
+            f_eye = _load_font(24, serif=False)
+            f_name = _load_font(76, serif=True)
+            f_role = _load_font(30, serif=False)
+            tx = int(860 * scale_x)
+            draw.text((tx, height * 0.36), nickname.upper(), font=f_eye, fill=(*accent_rgb, 245))
+            draw.text((tx, height * 0.42), name, font=f_name, fill=(*text_rgb, 255))
+            draw.line([(tx, height * 0.54), (tx + int(220 * scale_x), height * 0.54)], fill=(*accent_rgb, 220), width=3)
+            if role:
+                draw.text((tx, height * 0.57), role, font=f_role, fill=(*muted_rgb, 235))
     else:
         # chapter_title & blooper_title
-        f_eye = _load_font(22, serif=False)
-        f_title = _load_font(76, serif=True)
-        f_sub = _load_font(26, serif=False)
-        eyebrow = str(shot.get("eyebrow") or ("OUTTAKES" if gtype == "blooper_title" else ""))
-        title = str(shot.get("title") or ("Bloopers & Outtakes" if gtype == "blooper_title" else "Chapter"))
+        eyebrow = str(shot.get("eyebrow") or ("POST-CREDITS" if (gtype == "blooper_title" and is_prestige) else ("OUTTAKES" if gtype == "blooper_title" else "")))
+        title = str(shot.get("title") or ("Trail Outtakes" if gtype == "blooper_title" else "Chapter"))
         sub_parts = [shot.get("subtitle"), shot.get("date_label"), shot.get("coordinates_label")]
         sub = "  ·  ".join(str(p) for p in sub_parts if p)
 
-        if eyebrow:
-            _center_text(height * 0.34, eyebrow.upper(), f_eye, (*accent_rgb, 245))
-        _center_text(height * 0.42, title, f_title, (*text_rgb, 255))
-        draw.line([(width * 0.5 - 110, height * 0.56), (width * 0.5 + 110, height * 0.56)], fill=(*accent_rgb, 220), width=2)
-        if sub:
-            _center_text(height * 0.60, sub, f_sub, (*muted_rgb, 230))
+        if is_prestige:
+            f_eye = _load_font(18, serif=False)
+            f_title = _load_font(76 if len(title) <= 28 else 62, serif=True)
+            f_sub = _load_font(24, serif=False)
+            tracking = 3.0 * scale_x
+
+            if gtype == "blooper_title":
+                # Solid crimson POST-CREDITS pill badge
+                pill_lbl = eyebrow.upper() or "POST-CREDITS"
+                tw, th = _measure_tracked(pill_lbl, f_eye, tracking)
+                px_pad = int(22 * scale_x)
+                py_pad = int(10 * scale_y)
+                pw = int(round(tw + px_pad * 2))
+                ph = max(int(34 * scale_y), int(round(th + py_pad * 2)))
+                px0 = (width - pw) // 2
+                py0 = int(height * 0.34)
+                draw.rounded_rectangle([px0, py0, px0 + pw, py0 + ph], radius=max(4, int(5 * scale_y)), fill=(*crimson_rgb, 240))
+                _draw_tracked(px0 + px_pad, py0 + (ph - th) / 2.0 - 2 * scale_y, pill_lbl, f_eye, (255, 255, 255, 252), tracking)
+                _center_text(height * 0.44, title, f_title, (*text_rgb, 255))
+                if sub:
+                    _center_text(height * 0.56, sub, f_sub, (*muted_rgb, 220))
+            else:
+                # Prestige chapter card: dark-bordered champagne-gold eyebrow pill + crimson dot
+                if eyebrow:
+                    pill_lbl = eyebrow.upper()
+                    tw, th = _measure_tracked(pill_lbl, f_eye, tracking)
+                    dot_r = max(3, int(round(4 * scale_y)))
+                    dot_gap = int(12 * scale_x)
+                    px_pad = int(20 * scale_x)
+                    py_pad = int(10 * scale_y)
+                    pw = int(round(px_pad * 2 + dot_r * 2 + dot_gap + tw))
+                    ph = max(int(36 * scale_y), int(round(th + py_pad * 2)))
+                    px0 = (width - pw) // 2
+                    py0 = int(height * 0.325)
+                    draw.rounded_rectangle(
+                        [px0, py0, px0 + pw, py0 + ph],
+                        radius=max(4, int(5 * scale_y)),
+                        fill=(10, 12, 16, 212),
+                        outline=(*accent_rgb, 165),
+                        width=max(1, int(round(1.5 * scale_y))),
+                    )
+                    dcx = px0 + px_pad + dot_r
+                    dcy = py0 + ph // 2
+                    draw.ellipse([dcx - dot_r, dcy - dot_r, dcx + dot_r, dcy + dot_r], fill=(*crimson_rgb, 240))
+                    _draw_tracked(px0 + px_pad + dot_r * 2 + dot_gap, py0 + (ph - th) / 2.0 - 2 * scale_y, pill_lbl, f_eye, (*accent_rgb, 245), tracking)
+                    # Subtle centered crimson-gold hairline rule under eyebrow pill
+                    rule_y = py0 + ph + int(22 * scale_y)
+                    draw.line([(width * 0.5 - 110 * scale_x, rule_y), (width * 0.5 + 110 * scale_x, rule_y)], fill=(*crimson_rgb, 130), width=max(1, int(2 * scale_y)))
+                _center_text(height * 0.435, title, f_title, (*text_rgb, 255))
+                if sub:
+                    _center_text(height * 0.565, sub, f_sub, (*muted_rgb, 225))
+        else:
+            f_eye = _load_font(22, serif=False)
+            f_title = _load_font(76, serif=True)
+            f_sub = _load_font(26, serif=False)
+            if eyebrow:
+                _center_text(height * 0.34, eyebrow.upper(), f_eye, (*accent_rgb, 245))
+            _center_text(height * 0.42, title, f_title, (*text_rgb, 255))
+            draw.line([(width * 0.5 - 110 * scale_x, height * 0.56), (width * 0.5 + 110 * scale_x, height * 0.56)], fill=(*accent_rgb, 220), width=2)
+            if sub:
+                _center_text(height * 0.60, sub, f_sub, (*muted_rgb, 230))
 
     card_png.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(card_png, format="PNG")
@@ -1268,6 +1768,7 @@ def _render_graphic_shot(
     shot_transition_out: str = "cut",
     shot_index: int = 0,
     is_last_shot: bool = False,
+    proxy_dir: Path | None = None,
 ) -> list[str]:
     """Render `media_type == 'graphic'` via bespoke `rendered_card_path` or styled Pillow/FFmpeg card (video-only)."""
     dur = _shot_output_duration(shot)
@@ -1327,9 +1828,10 @@ def _render_graphic_shot(
                 "-pix_fmt", "yuv420p", "-video_track_timescale", "90000",
                 str(out_clip),
             ]
+        eff_pre = _ensure_photo_proxy(pre_path, proxy_dir=proxy_dir, dry_run=dry_run)
         return [
             "ffmpeg", "-y",
-            "-loop", "1", "-t", f"{dur + 0.25:.4f}", "-i", str(pre_path),
+            "-loop", "1", "-t", f"{dur + 0.25:.4f}", "-i", str(eff_pre),
             "-vf", vf,
             "-an", "-r", str(fps), "-frames:v", str(n_frames),
             "-c:v", "libx264", "-preset", "medium", "-crf", "18",
@@ -1341,7 +1843,7 @@ def _render_graphic_shot(
     card_png = cards_dir / f"{out_clip.stem}_card.png"
     rendered_png = False
     if not dry_run:
-        rendered_png = _render_card_png_pillow(shot, card_png, width, height, style_pack)
+        rendered_png = _render_card_png_pillow(shot, card_png, width, height, style_pack, proxy_dir=proxy_dir)
 
     if rendered_png:
         zoom_pct = float((style_pack.get("cards") or {}).get("backdrop_zoom_pct", 0.04))
@@ -1378,7 +1880,8 @@ def _render_graphic_shot(
     backdrop_raw = shot.get("backdrop_path")
     use_backdrop = bool(backdrop_raw and (Path(str(backdrop_raw)).expanduser().is_file() or dry_run))
     if use_backdrop and backdrop_raw:
-        in_args = ["-loop", "1", "-t", f"{dur + 0.25:.4f}", "-i", str(Path(str(backdrop_raw)).expanduser())]
+        eff_bd = _ensure_photo_proxy(str(backdrop_raw), proxy_dir=proxy_dir, dry_run=dry_run)
+        in_args = ["-loop", "1", "-t", f"{dur + 0.25:.4f}", "-i", str(eff_bd)]
         base_vf = [
             f"scale={width}:{height}:force_original_aspect_ratio=increase",
             f"crop={width}:{height},setsar=1,gblur=sigma=20,eq=brightness=-0.22",
@@ -1473,8 +1976,9 @@ def _compute_shot_cache_key(
     shot_index: int,
     is_last_shot: bool,
     eff_layout: str,
+    use_lut: bool = True,
 ) -> str:
-    """Compute content-hash key from shot config, style settings, renderer version, and source mtime/size."""
+    """Compute content-hash key from shot config, style settings, renderer version, and original source stats."""
     source_stats: list[dict[str, Any]] = []
     paths_to_check: list[str] = []
     for k in ("source_path", "pair_source_path", "backdrop_path", "mask_path", "rendered_card_path"):
@@ -1494,12 +1998,14 @@ def _compute_shot_cache_key(
     payload = {
         "renderer_version": RENDERER_VERSION,
         "shot": shot,
+        "dynamic_layout": shot.get("dynamic_layout"),
         "width": width,
         "height": height,
         "fps": fps,
         "stabilize": stabilize,
         "style_id": style_id,
         "look_vf": look_vf,
+        "use_lut": use_lut,
         "grain_vf": grain_vf,
         "layouts": style_pack.get("layouts"),
         "textures": style_pack.get("textures"),
@@ -1514,6 +2020,40 @@ def _compute_shot_cache_key(
     }
     blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
+
+
+def _compute_segment_cache_key(
+    seg_shots: list[dict[str, Any]],
+    seg_clip_paths: list[Path],
+    fps: int,
+    style_pack: dict[str, Any],
+) -> str:
+    """Compute SHA-256 cache key for a cut-aligned timeline segment from clip stats and transitions."""
+    clip_stats: list[dict[str, Any]] = []
+    for p in seg_clip_paths:
+        if p.is_file():
+            st = p.stat()
+            clip_stats.append({"path": str(p.resolve()), "mtime_ns": st.st_mtime_ns, "size": st.st_size})
+        else:
+            clip_stats.append({"path": str(p), "missing": True})
+
+    trans_sig = [
+        {
+            "shot_id": s.get("shot_id"),
+            "transition_out": s.get("transition_out"),
+            "transition": s.get("transition"),
+            "transition_duration_sec": s.get("transition_duration_sec"),
+        }
+        for s in seg_shots
+    ]
+    payload = {
+        "renderer_version": RENDERER_VERSION,
+        "fps": fps,
+        "transitions_cfg": style_pack.get("transitions"),
+        "transitions": trans_sig,
+        "clips": clip_stats,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def _build_video_timeline_cmd(
@@ -1575,9 +2115,16 @@ def _build_video_timeline_cmd(
                 f"{prev_lbl}[vin{idx}]xfade=transition={xf_name}:duration={ov:.6f}:offset={offset:.6f}{mid_lbl}"
             )
             if post_fx == "warm_burn":
+                t0_s = f"{offset:.4f}"
+                t1_s = f"{offset + ov:.4f}"
+                d_s = f"{max(0.05, ov):.4f}"
                 fc_parts.append(
-                    f"{mid_lbl}colorbalance=rs=0.22:gs=0.08:bs=-0.16:rh=0.24:gh=0.10:bh=-0.14:"
-                    f"enable='between(t,{offset:.4f},{offset + ov:.4f})'{final_lbl}"
+                    f"{mid_lbl}eq=brightness='0.11*sin(PI*(t-{t0_s})/{d_s})':"
+                    f"gamma_r='1+0.22*sin(PI*(t-{t0_s})/{d_s})':"
+                    f"gamma_g='1+0.07*sin(PI*(t-{t0_s})/{d_s})':"
+                    f"gamma_b='1-0.14*sin(PI*(t-{t0_s})/{d_s})':"
+                    f"saturation='1+0.20*sin(PI*(t-{t0_s})/{d_s})':"
+                    f"eval=frame:enable='between(t,{t0_s},{t1_s})'{final_lbl}"
                 )
             prev_lbl = final_lbl
         else:
@@ -1684,7 +2231,9 @@ def _build_4track_audio_mix_cmd(
                     chosen_tile = next((t for t in tiles if t.get("audio_lead")), None)
                 if chosen_tile and str(chosen_tile.get("media_type", "")).lower() == "video":
                     nat_src = Path(str(chosen_tile["source_path"])).expanduser()
-                    src_in = float(chosen_tile.get("in_sec", 0.0))
+                    src_in = float(chosen_tile.get("render_in_sec", chosen_tile.get("in_sec", 0.0)))
+                    if chosen_tile.get("speed") is not None:
+                        sp_rate = max(0.2, min(8.0, float(chosen_tile["speed"])))
                     if chosen_tile.get("source_duration_sec") is not None:
                         src_dur = float(chosen_tile["source_duration_sec"])
             elif mtype == "video" and shot.get("source_path"):
@@ -1833,17 +2382,18 @@ def _build_4track_audio_mix_cmd(
 
 
 def _two_pass_loudnorm(input_av: Path, output_master: Path, dry_run: bool) -> list[list[str]]:
-    """Apply two-pass EBU R128 mastering: -14 LUFS, LRA=9, TP=-1.0, linear=true."""
+    """Apply two-pass EBU R128 mastering: -14 LUFS, LRA=9, TP=-1.2, linear=true, locked 48 kHz stereo."""
     pass1_cmd = [
         "ffmpeg", "-y", "-i", str(input_av),
-        "-af", "loudnorm=I=-14:LRA=9:TP=-1.0:print_format=json",
+        "-af", "loudnorm=I=-14:LRA=9:TP=-1.2:print_format=json",
         "-f", "null", "-",
     ]
     if dry_run:
         pass2_placeholder = [
             "ffmpeg", "-y", "-i", str(input_av),
             "-c:v", "copy",
-            "-af", "loudnorm=I=-14:LRA=9:TP=-1.0:linear=true",
+            "-af", "loudnorm=I=-14:LRA=9:TP=-1.2:linear=true",
+            "-ar", "48000", "-ac", "2",
             "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart",
             str(output_master),
         ]
@@ -1852,7 +2402,7 @@ def _two_pass_loudnorm(input_av: Path, output_master: Path, dry_run: bool) -> li
     p1 = _run(pass1_cmd, timeout=300)
     match = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", p1.stderr or "", re.DOTALL)
     use_copy_silent = False
-    af = "loudnorm=I=-14:LRA=9:TP=-1.0:linear=true"
+    af = "loudnorm=I=-14:LRA=9:TP=-1.2:linear=true"
     if match:
         stats = json.loads(match.group(0))
         try:
@@ -1863,7 +2413,7 @@ def _two_pass_loudnorm(input_av: Path, output_master: Path, dry_run: bool) -> li
             off = float(stats["target_offset"])
             if all(math.isfinite(v) for v in (in_i, in_lra, in_tp, in_th, off)) and in_i > -70.0:
                 af = (
-                    f"loudnorm=I=-14:LRA=9:TP=-1.0:"
+                    f"loudnorm=I=-14:LRA=9:TP=-1.2:"
                     f"measured_I={in_i:.2f}:measured_LRA={in_lra:.2f}:"
                     f"measured_TP={in_tp:.2f}:measured_thresh={in_th:.2f}:"
                     f"offset={off:.2f}:linear=true"
@@ -1883,6 +2433,7 @@ def _two_pass_loudnorm(input_av: Path, output_master: Path, dry_run: bool) -> li
         pass2_cmd = [
             "ffmpeg", "-y", "-i", str(input_av),
             "-c:v", "copy", "-af", af,
+            "-ar", "48000", "-ac", "2",
             "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart",
             str(output_master),
         ]
@@ -1970,8 +2521,9 @@ def _qa_compute_edl_timeline(
 def _qa_extract_frame_jpg(master_path: Path, t_sec: float, out_jpg: Path, cell_w: int, cell_h: int) -> bool:
     proc = _run(
         [
-            "ffmpeg", "-y", "-ss", f"{max(0.0, t_sec):.3f}", "-i", str(master_path),
-            "-frames:v", "1",
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{max(0.0, t_sec):.3f}", "-i", str(master_path),
+            "-an", "-sn", "-dn", "-frames:v", "1",
             "-vf", f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2:color=0x101218",
             "-q:v", "3",
             str(out_jpg),
@@ -2001,7 +2553,7 @@ def _qa_render_contact_sheet(
             ok = _qa_extract_frame_jpg(master_path, ts, fp, cell_w, cell_h)
             return i, (fp if ok else None), lbl
 
-        with ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as pool:
+        with ThreadPoolExecutor(max_workers=min(3, max(1, len(items)))) as pool:
             futs = [pool.submit(_grab, i, ts, lbl) for i, (ts, lbl) in enumerate(items)]
             for fut in as_completed(futs):
                 i, fp, lbl = fut.result()
@@ -2067,8 +2619,9 @@ def _qa_measure_signalstats(master_path: Path, sample_sec: float) -> dict[str, f
     """Run FFmpeg signalstats on a single frame and return YAVG/YMIN/YMAX/SATAVG/YLOW/YHIGH."""
     proc = _run(
         [
-            "ffmpeg", "-y", "-ss", f"{max(0.0, sample_sec):.3f}", "-i", str(master_path),
-            "-frames:v", "1",
+            "ffmpeg", "-y", "-hide_banner",
+            "-ss", f"{max(0.0, sample_sec):.3f}", "-i", str(master_path),
+            "-an", "-sn", "-dn", "-frames:v", "1",
             "-vf", "signalstats,metadata=mode=print:file=-",
             "-f", "null", "-",
         ],
@@ -2081,6 +2634,57 @@ def _qa_measure_signalstats(master_path: Path, sample_sec: float) -> dict[str, f
     return metrics
 
 
+def _qa_measure_end_frame_luma(end_frame: Path, master_path: Path, dur: float) -> float | None:
+    """Compute mean luminance (0..255) of end_frame_check.jpg via Pillow grayscale mean (fallback: signalstats)."""
+    if end_frame.is_file() and end_frame.stat().st_size > 0:
+        try:
+            from PIL import Image, ImageStat  # type: ignore
+
+            with Image.open(end_frame) as im:
+                stat = ImageStat.Stat(im.convert("L"))
+                if stat.mean:
+                    return round(float(stat.mean[0]), 2)
+        except Exception:  # noqa: BLE001
+            pass
+    m = _qa_measure_signalstats(master_path, max(0.0, dur - 0.05))
+    return m.get("YAVG")
+
+
+def _qa_measure_audio_loudness(master_path: Path) -> dict[str, float | None]:
+    """Run fast single-pass EBU R128 loudness check on master audio stream."""
+    out: dict[str, float | None] = {
+        "integrated_lufs": None,
+        "true_peak_dbtp": None,
+        "lra_lu": None,
+    }
+    proc = _run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-vn", "-i", str(master_path),
+            "-af", "loudnorm=I=-14:LRA=9:TP=-1.2:print_format=json",
+            "-f", "null", "-",
+        ],
+        timeout=120,
+    )
+    match = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", proc.stderr or "", re.DOTALL)
+    if not match:
+        return out
+    try:
+        data = json.loads(match.group(0))
+        for dst_k, src_k in (
+            ("integrated_lufs", "input_i"),
+            ("true_peak_dbtp", "input_tp"),
+            ("lra_lu", "input_lra"),
+        ):
+            raw_v = data.get(src_k)
+            if raw_v is not None:
+                val = float(raw_v)
+                if math.isfinite(val):
+                    out[dst_k] = round(val, 2)
+    except (ValueError, json.JSONDecodeError):
+        pass
+    return out
+
+
 def extract_qa_artifacts(
     master_path: Path,
     qa_dir: Path,
@@ -2088,7 +2692,7 @@ def extract_qa_artifacts(
     render_report: dict[str, Any] | None = None,
     chunk_sec: int = 60,
 ) -> dict[str, Any]:
-    """Extract EDL-aware QA sheets, transition strips, collage sheet, signalstats metrics, and <=60s chunks."""
+    """Extract EDL-aware QA sheets, transition strips, collage sheet, broadcast metrics, and <=60s chunks in parallel."""
     qa_dir.mkdir(parents=True, exist_ok=True)
     info = _probe_video_info(master_path, dry_run=False)
     dur = float(info["duration_sec"]) if info.get("duration_sec") else 60.0
@@ -2098,61 +2702,78 @@ def extract_qa_artifacts(
 
     end_frame = qa_dir / "end_frame_check.jpg"
     _run(
-        ["ffmpeg", "-y", "-sseof", "-0.05", "-i", str(master_path), "-frames:v", "1", "-q:v", "2", str(end_frame)],
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-sseof", "-0.05", "-i", str(master_path), "-an", "-frames:v", "1", "-q:v", "2", str(end_frame)],
         timeout=30,
     )
     if not end_frame.is_file() or end_frame.stat().st_size == 0:
         _run(
-            ["ffmpeg", "-y", "-ss", f"{max(0.0, dur - 0.08):.3f}", "-i", str(master_path), "-frames:v", "1", "-q:v", "2", str(end_frame)],
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, dur - 0.08):.3f}", "-i", str(master_path), "-an", "-frames:v", "1", "-q:v", "2", str(end_frame)],
             timeout=30,
         )
+    end_frame_luma = _qa_measure_end_frame_luma(end_frame, master_path, dur)
 
+    # Parallelize <=60s chunk extraction + master audio EBU R128 scan
     n_chunks = max(1, math.ceil(dur / chunk_sec))
-    chunks: list[str] = []
-    for idx in range(n_chunks):
+
+    def _extract_chunk(idx: int) -> tuple[int, str | None]:
         start = idx * chunk_sec
         chunk_out = qa_dir / f"qa_chunk_{idx + 1:02d}.mp4"
         _run(
             [
-                "ffmpeg", "-y", "-ss", str(start), "-t", str(chunk_sec),
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", str(start), "-t", str(chunk_sec),
                 "-i", str(master_path),
-                "-vf", f"scale={chunk_scale}", "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k",
+                "-vf", f"scale={chunk_scale}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
                 str(chunk_out),
             ],
             timeout=120,
         )
-        if chunk_out.exists():
-            chunks.append(str(chunk_out))
+        return idx, (str(chunk_out) if chunk_out.is_file() and chunk_out.stat().st_size > 0 else None)
+
+    chunk_results: dict[int, str] = {}
+    audio_loudness: dict[str, float | None] = {"integrated_lufs": None, "true_peak_dbtp": None, "lra_lu": None}
+    with ThreadPoolExecutor(max_workers=2) as chunk_pool:
+        loud_fut = chunk_pool.submit(_qa_measure_audio_loudness, master_path) if info.get("has_audio") else None
+        chunk_futs = [chunk_pool.submit(_extract_chunk, i) for i in range(n_chunks)]
+        for fut in as_completed(chunk_futs):
+            idx, cp = fut.result()
+            if cp:
+                chunk_results[idx] = cp
+        if loud_fut is not None:
+            audio_loudness = loud_fut.result()
+    chunks = [chunk_results[i] for i in sorted(chunk_results)]
 
     # Overview 9-frame contact sheet (`qa_sheet_01.jpg`, ending at -0.05s)
     overview_items: list[tuple[float, str]] = []
     for k in range(9):
         t_s = max(0.0, dur - 0.05) if k == 8 else min(max(0.0, dur - 0.05), dur * (0.04 + 0.90 * k / 8.0))
         overview_items.append((t_s, f"#{k + 1:02d} | {_qa_format_ts(t_s)}"))
-    qa_sheet_path = _qa_render_contact_sheet(master_path, overview_items, qa_dir / "qa_sheet_01.jpg", cols=3, cell_w=cell_w, cell_h=cell_h)
 
     video_alignment_path: str | None = None
     chapter_cards_path: str | None = None
     collages_path: str | None = None
     transitions_path: str | None = None
-    metrics_path: str | None = None
+    qa_sheet_path: str | None = None
+
+    records: list[dict[str, Any]] = []
+    expected_dur = dur
+    drift_ms = 0.0
+    video_items: list[tuple[float, str]] = []
+    graphic_items: list[tuple[float, str]] = []
+    collage_items: list[tuple[float, str]] = []
+    transition_items: list[tuple[float, str]] = []
+    telemetry_targets: list[tuple[dict[str, Any], float]] = []
 
     if edl:
         records, expected_dur = _qa_compute_edl_timeline(edl, dur, render_report=render_report)
         drift_ms = round((dur - expected_dur) * 1000.0, 1)
 
-        video_items: list[tuple[float, str]] = []
-        graphic_items: list[tuple[float, str]] = []
-        collage_items: list[tuple[float, str]] = []
-        transition_items: list[tuple[float, str]] = []
-        telemetry_targets: list[tuple[dict[str, Any], float]] = []
-
         for rec in records:
             shot = rec["shot"]
             sid = rec["shot_id"]
             mtype = str(shot.get("media_type", "photo")).lower()
-            layout = str(shot.get("layout") or shot.get("aspect_handling") or "single").lower()
+            layout = str(shot.get("dynamic_layout") or shot.get("layout") or shot.get("aspect_handling") or "single").lower()
             tiles = shot.get("tiles")
             is_multi = (layout in MULTI_TILE_LAYOUTS) or (isinstance(tiles, list) and len(tiles) >= 2) or bool(shot.get("pair_source_path"))
             has_video_tile = isinstance(tiles, list) and any(str(t.get("media_type", "")).lower() == "video" for t in tiles)
@@ -2187,26 +2808,42 @@ def extract_qa_artifacts(
                 transition_items.append((t_mid, f"{pair_lbl} MID ({t_mid:.2f}s)"))
                 transition_items.append((t_post, f"{pair_lbl} POST ({t_post:.2f}s)"))
 
-        if video_items:
-            video_alignment_path = _qa_render_contact_sheet(
-                master_path, video_items, qa_dir / "qa_video_alignment.jpg", cols=3, cell_w=cell_w, cell_h=cell_h
-            )
-        if graphic_items:
-            chapter_cards_path = _qa_render_contact_sheet(
-                master_path, graphic_items, qa_dir / "qa_chapter_cards.jpg", cols=3, cell_w=cell_w, cell_h=cell_h
-            )
-        if collage_items:
-            collage_w, collage_h = (540, 960) if is_vertical else (960, 540)
-            collages_path = _qa_render_contact_sheet(
-                master_path, collage_items, qa_dir / "qa_collages.jpg", cols=2, cell_w=collage_w, cell_h=collage_h
-            )
-        if transition_items:
-            transitions_path = _qa_render_contact_sheet(
-                master_path, transition_items, qa_dir / "qa_transitions.jpg", cols=3, cell_w=cell_w, cell_h=cell_h
-            )
+    # Parallelize all contact sheet renders
+    sheet_jobs: list[tuple[str, list[tuple[float, str]], Path, int, int, int]] = [
+        ("overview", overview_items, qa_dir / "qa_sheet_01.jpg", 3, cell_w, cell_h),
+    ]
+    if video_items:
+        sheet_jobs.append(("video_alignment", video_items, qa_dir / "qa_video_alignment.jpg", 3, cell_w, cell_h))
+    if graphic_items:
+        sheet_jobs.append(("chapter_cards", graphic_items, qa_dir / "qa_chapter_cards.jpg", 3, cell_w, cell_h))
+    if collage_items:
+        collage_w, collage_h = (540, 960) if is_vertical else (960, 540)
+        sheet_jobs.append(("collages", collage_items, qa_dir / "qa_collages.jpg", 2, collage_w, collage_h))
+    if transition_items:
+        sheet_jobs.append(("transitions", transition_items, qa_dir / "qa_transitions.jpg", 3, cell_w, cell_h))
 
-        # Signalstats telemetry per shot (parallelized for speed)
-        shot_stats_out: list[dict[str, Any]] = [{} for _ in telemetry_targets]
+    sheet_out: dict[str, str | None] = {}
+    with ThreadPoolExecutor(max_workers=2) as sheet_pool:
+        sfuts = {
+            sheet_pool.submit(_qa_render_contact_sheet, master_path, items, out_p, cols, cw, ch): key
+            for key, items, out_p, cols, cw, ch in sheet_jobs
+        }
+        for fut in as_completed(sfuts):
+            sheet_out[sfuts[fut]] = fut.result()
+
+    qa_sheet_path = sheet_out.get("overview")
+    video_alignment_path = sheet_out.get("video_alignment")
+    chapter_cards_path = sheet_out.get("chapter_cards")
+    collages_path = sheet_out.get("collages")
+    transitions_path = sheet_out.get("transitions")
+
+    # Signalstats telemetry per shot (parallelized)
+    shot_stats_out: list[dict[str, Any]] = []
+    baseline: dict[str, Any] = {"photo_count": 0, "median_YMIN": None, "median_YAVG": None, "median_SATAVG": None}
+    flagged_shots: list[dict[str, Any]] = []
+
+    if telemetry_targets:
+        shot_stats_out = [{} for _ in telemetry_targets]
 
         def _measure_one(pos: int, rec: dict[str, Any], ts: float) -> tuple[int, dict[str, Any]]:
             m = _qa_measure_signalstats(master_path, ts)
@@ -2214,7 +2851,7 @@ def extract_qa_artifacts(
             return pos, {
                 "shot_id": rec["shot_id"],
                 "media_type": str(sh.get("media_type", "photo")).lower(),
-                "layout": str(sh.get("layout") or sh.get("aspect_handling") or "single").lower(),
+                "layout": str(sh.get("dynamic_layout") or sh.get("layout") or sh.get("aspect_handling") or "single").lower(),
                 "sample_sec": round(ts, 3),
                 "YAVG": m.get("YAVG"),
                 "YMIN": m.get("YMIN"),
@@ -2240,7 +2877,6 @@ def extract_qa_artifacts(
             "median_SATAVG": round(statistics.median(photo_sats), 2) if photo_sats else None,
         }
 
-        flagged_shots: list[dict[str, Any]] = []
         for row in shot_stats_out:
             ymin = row.get("YMIN")
             yavg = row.get("YAVG")
@@ -2268,32 +2904,79 @@ def extract_qa_artifacts(
             if flags:
                 flagged_shots.append({"shot_id": row["shot_id"], "sample_sec": row["sample_sec"], "flags": flags})
 
-        metrics_payload = {
-            "master": str(master_path),
-            "probed_duration_sec": round(dur, 3),
-            "expected_duration_sec": round(expected_dur, 3),
-            "drift_ms": drift_ms,
-            "drift_flag": abs(drift_ms) > 250.0,
-            "sdr_photo_baseline": baseline,
-            "shots": shot_stats_out,
-            "flagged_shots": flagged_shots,
-            "summary": {
-                "shots_analyzed": len(shot_stats_out),
-                "flagged_count": len(flagged_shots),
-                "video_alignment_count": len(video_items),
-                "chapter_card_count": len(graphic_items),
-                "collage_count": len(collage_items),
-                "transition_count": len(transition_items) // 3,
-            },
-        }
-        mp = qa_dir / "qa_metrics.json"
-        mp.write_text(json.dumps(metrics_payload, indent=2) + "\n", encoding="utf-8")
-        metrics_path = str(mp)
+    # Broadcast audio & end-frame quality flags
+    audio_sr_hz = info.get("audio_sample_rate_hz")
+    int_lufs = audio_loudness.get("integrated_lufs")
+    tp_dbtp = audio_loudness.get("true_peak_dbtp")
+    lra_lu = audio_loudness.get("lra_lu")
+
+    audio_flags: list[str] = []
+    if info.get("has_audio") and audio_sr_hz is not None and audio_sr_hz != 48000:
+        audio_flags.append(f"non_standard_sample_rate:{audio_sr_hz}Hz")
+    if int_lufs is not None and int_lufs > -70.0 and not (-15.0 <= int_lufs <= -13.0):
+        audio_flags.append(f"loudness_out_of_range:{int_lufs}LUFS")
+    if tp_dbtp is not None and tp_dbtp > -0.2:
+        audio_flags.append(f"true_peak_too_hot:{tp_dbtp}dBTP")
+
+    visual_flags: list[str] = []
+    if records:
+        last_shot = records[-1]["shot"]
+        exp_fade_out = last_shot.get("fade_out")
+        expects_black_tail = (
+            (exp_fade_out is not None and float(exp_fade_out) > 0.05)
+            or (str(last_shot.get("media_type", "")).lower() == "graphic" and exp_fade_out is None)
+        )
+        if expects_black_tail and end_frame_luma is not None and end_frame_luma > 35.0:
+            visual_flags.append(f"end_frame_stuck_bright:{end_frame_luma}")
+
+    total_flagged = len(flagged_shots) + len(audio_flags) + len(visual_flags)
+
+    metrics_payload = {
+        "master": str(master_path),
+        "probed_duration_sec": round(dur, 3),
+        "expected_duration_sec": round(expected_dur, 3),
+        "drift_ms": drift_ms,
+        "drift_flag": abs(drift_ms) > 250.0,
+        "end_frame_luma": end_frame_luma,
+        "audio_sample_rate_hz": audio_sr_hz,
+        "integrated_lufs": int_lufs,
+        "true_peak_dbtp": tp_dbtp,
+        "lra_lu": lra_lu,
+        "audio_flags": audio_flags,
+        "visual_flags": visual_flags,
+        "sdr_photo_baseline": baseline,
+        "shots": shot_stats_out,
+        "flagged_shots": flagged_shots,
+        "summary": {
+            "shots_analyzed": len(shot_stats_out),
+            "flagged_count": total_flagged,
+            "visual_flagged_count": len(flagged_shots) + len(visual_flags),
+            "audio_flagged_count": len(audio_flags),
+            "video_alignment_count": len(video_items),
+            "chapter_card_count": len(graphic_items),
+            "collage_count": len(collage_items),
+            "transition_count": len(transition_items) // 3,
+        },
+    }
+    metrics_json = json.dumps(metrics_payload, indent=2) + "\n"
+    mp = qa_dir / "qa_metrics.json"
+    mp.write_text(metrics_json, encoding="utf-8")
+    # Also mirror to ./work/qa_metrics.json when qa_dir is ./work/qa so hooks/tools find it in either path
+    if qa_dir.name == "qa":
+        (qa_dir.parent / "qa_metrics.json").write_text(metrics_json, encoding="utf-8")
+    metrics_path = str(mp)
 
     return {
         "master": str(master_path),
         "duration_sec": round(dur, 2),
         "end_frame_check": str(end_frame) if end_frame.exists() else None,
+        "end_frame_luma": end_frame_luma,
+        "audio_sample_rate_hz": audio_sr_hz,
+        "integrated_lufs": int_lufs,
+        "true_peak_dbtp": tp_dbtp,
+        "lra_lu": lra_lu,
+        "audio_flags": audio_flags,
+        "visual_flags": visual_flags,
         "qa_sheets": [qa_sheet_path] if qa_sheet_path else [],
         "qa_video_alignment": video_alignment_path,
         "qa_chapter_cards": chapter_cards_path,
@@ -2315,21 +2998,34 @@ def render_trip(
     dry_run: bool = False,
     workers: int = 1,
     reuse_cache: bool = False,
+    use_proxies: bool = True,
+    use_lut: bool = True,
+    stop_after_seg: int | None = None,
 ) -> dict[str, Any]:
     """Render all EDL shots (parallel + cacheable), assemble cut-aligned xfade segments, mix 4-track audio, and master."""
     clips_dir = work_dir / "rendered_shots"
     cards_dir = work_dir / "graphic_cards"
+    proxy_dir = (work_dir / "photo_proxies_2x") if use_proxies else None
+    lut_dir = work_dir / "luts"
     clips_dir.mkdir(parents=True, exist_ok=True)
 
     avail_filters = (
         _probe_filters()
         if not dry_run
-        else {"zscale", "tonemap", "signalstats", "vidstabdetect", "vidstabtransform", "acrossfade", "loudnorm", "xfade", "boxblur", "adelay", "amix"}
+        else {
+            "zscale", "tonemap", "signalstats", "vidstabdetect", "vidstabtransform",
+            "acrossfade", "loudnorm", "xfade", "boxblur", "adelay", "amix", "lut3d", "ebur128",
+        }
     )
 
     style_pack = _load_style_pack(edl)
     style_id = str(style_pack.get("style_id") or edl.get("style_id") or "cinema_doc")
-    look_id, look_vf, grain_vf = _resolve_grade_and_grain(edl, style_pack)
+    look_id, raw_look_vf, grain_vf = _resolve_grade_and_grain(edl, style_pack)
+
+    if use_lut:
+        eff_look_vf, lut_path = _compile_vf_to_cube_lut(raw_look_vf, lut_dir, avail_filters, dry_run=dry_run)
+    else:
+        eff_look_vf, lut_path = raw_look_vf, None
 
     raw_shots = edl.get("shots", [])
     if not raw_shots:
@@ -2350,7 +3046,9 @@ def render_trip(
         or (style_pack.get("layouts") or {}).get("default_portrait_layout")
         or "blurred_bg_pillarbox"
     )
+    prefer_dynamic_collages = bool((style_pack.get("layouts") or {}).get("prefer_dynamic_collages", False))
 
+    # Quantize every shot duration to exact frame counts BEFORE hashing cache keys
     for raw_shot in raw_shots:
         raw_dur = _shot_output_duration(raw_shot)
         shot_dur = max(2, int(round(raw_dur * fps))) / float(fps)
@@ -2372,6 +3070,7 @@ def render_trip(
         mtype = str(shot.get("media_type", "photo")).lower()
         orient = str(shot.get("orientation", "landscape")).lower()
         layout = str(shot.get("layout") or shot.get("aspect_handling") or "single").lower()
+        dyn_layout = str(shot.get("dynamic_layout") or "").lower()
         has_tiles = isinstance(shot.get("tiles"), list) and len(shot["tiles"]) >= 2
         prev_trans_out = (
             str(shots[idx - 1].get("transition_out") or shots[idx - 1].get("transition") or "cut").lower()
@@ -2384,6 +3083,19 @@ def render_trip(
         # Determine effective layout consistently for both cache key & dispatch
         if mtype == "graphic":
             eff_layout = "graphic"
+        elif dyn_layout in DYNAMIC_COLLAGE_LAYOUTS:
+            eff_layout = dyn_layout
+        elif layout in DYNAMIC_COLLAGE_LAYOUTS:
+            eff_layout = layout
+        elif prefer_dynamic_collages and (has_tiles or shot.get("pair_source_path")) and layout in {
+            "split_2up_video", "split_diptych_pair", "bento_living_grid", "triptych_3up_video",
+        }:
+            eff_layout = {
+                "split_2up_video": "ambient_editorial_diptych",
+                "split_diptych_pair": "ambient_editorial_diptych",
+                "bento_living_grid": "ambient_bento_kinetic",
+                "triptych_3up_video": "dynamic_triptych_motion",
+            }[layout]
         elif layout in {"split_2up_video", "triptych_3up_video", "bento_living_grid", "polaroid_stack"} or (
             layout == "split_diptych_pair" and (has_tiles or shot.get("pair_source_path"))
         ):
@@ -2404,7 +3116,7 @@ def render_trip(
             fps=fps,
             stabilize=use_stab,
             style_id=style_id,
-            look_vf=look_vf,
+            look_vf=raw_look_vf,
             grain_vf=grain_vf,
             style_pack=style_pack,
             prev_transition_out=prev_trans_out,
@@ -2412,6 +3124,7 @@ def render_trip(
             shot_index=idx,
             is_last_shot=(idx == len(shots) - 1),
             eff_layout=eff_layout,
+            use_lut=bool(lut_path is not None),
         )
 
         if (
@@ -2427,6 +3140,37 @@ def render_trip(
 
         cache_misses += 1
 
+        if eff_layout in DYNAMIC_COLLAGE_LAYOUTS:
+            dc_shot = dict(shot)
+            dc_shot["dynamic_layout"] = eff_layout
+            dc_mod = _load_dynamic_collages()
+            plan_cmd = dc_mod.render_dynamic_collage_shot(
+                shot=dc_shot,
+                out_clip=clip_out,
+                width=width,
+                height=height,
+                fps=fps,
+                look_vf=eff_look_vf,
+                grain_vf=grain_vf,
+                style_pack=style_pack,
+                avail_filters=avail_filters,
+                proxy_dir=proxy_dir,
+                dry_run=True,
+            )
+            planned_cmds.append(plan_cmd)
+            shot_jobs.append(
+                {
+                    "kind": "dynamic_collage",
+                    "idx": idx,
+                    "shot_id": shot.get("shot_id", f"shot_{idx + 1:03d}"),
+                    "dc_shot": dc_shot,
+                    "clip_out": clip_out,
+                    "hash_file": hash_file,
+                    "cache_key": cache_key,
+                }
+            )
+            continue
+
         if mtype == "graphic":
             cmds = [
                 _render_graphic_shot(
@@ -2435,31 +3179,40 @@ def render_trip(
                     shot_transition_out=shot_trans_out,
                     shot_index=idx,
                     is_last_shot=(idx == len(shots) - 1),
+                    proxy_dir=proxy_dir,
                 )
             ]
         elif eff_layout in {"split_2up_video", "triptych_3up_video", "bento_living_grid", "polaroid_stack", "split_diptych_pair"}:
             cmds = [
                 _render_multi_tile_shot(
-                    shot, eff_layout, clip_out, width, height, fps, look_vf, grain_vf, style_pack, avail_filters, dry_run
+                    shot, eff_layout, clip_out, width, height, fps, eff_look_vf, grain_vf,
+                    style_pack, avail_filters, dry_run, proxy_dir=proxy_dir,
                 )
             ]
         elif mtype == "video":
             cmds = _render_video_shot(
-                shot, clip_out, width, height, fps, look_vf, grain_vf, style_pack,
+                shot, clip_out, width, height, fps, eff_look_vf, grain_vf, style_pack,
                 avail_filters, use_stab, clips_dir, dry_run, layout=eff_layout,
             )
         elif eff_layout in {"super8_frame", "blurred_bg_pillarbox"}:
             cmds = [
                 _render_portrait_or_framed_shot(
-                    shot, eff_layout, clip_out, width, height, fps, look_vf, grain_vf, style_pack, avail_filters, dry_run
+                    shot, eff_layout, clip_out, width, height, fps, eff_look_vf, grain_vf,
+                    style_pack, avail_filters, dry_run, proxy_dir=proxy_dir,
                 )
             ]
         else:
-            cmds = [_render_ken_burns_shot(shot, clip_out, width, height, fps, look_vf, grain_vf, style_pack)]
+            cmds = [
+                _render_ken_burns_shot(
+                    shot, clip_out, width, height, fps, eff_look_vf, grain_vf, style_pack,
+                    proxy_dir=proxy_dir, dry_run=dry_run,
+                )
+            ]
 
         planned_cmds.extend(cmds)
         shot_jobs.append(
             {
+                "kind": "ffmpeg",
                 "idx": idx,
                 "shot_id": shot.get("shot_id", f"shot_{idx + 1:03d}"),
                 "cmds": cmds,
@@ -2469,6 +3222,23 @@ def render_trip(
         )
 
     def _exec_shot_job(job: dict[str, Any]) -> None:
+        if job.get("kind") == "dynamic_collage":
+            dc_mod = _load_dynamic_collages()
+            dc_mod.render_dynamic_collage_shot(
+                shot=job["dc_shot"],
+                out_clip=job["clip_out"],
+                width=width,
+                height=height,
+                fps=fps,
+                look_vf=eff_look_vf,
+                grain_vf=grain_vf,
+                style_pack=style_pack,
+                avail_filters=avail_filters,
+                proxy_dir=proxy_dir,
+                dry_run=False,
+            )
+            job["hash_file"].write_text(job["cache_key"] + "\n", encoding="utf-8")
+            return
         for cmd in job["cmds"]:
             res = _run(cmd, timeout=300)
             if res.returncode != 0:
@@ -2494,56 +3264,105 @@ def render_trip(
             for idx in range(len(shots))
         ]
 
-    # Step 1: Cut-aligned segment video assembly (~10-15 shots per segment + lossless -c copy concat)
+    # Step 1: Resumable cut-aligned segment video assembly (~10-15 shots per segment + .sha256 sidecars)
     video_timeline = work_dir / "timeline_video.mp4"
     segments = _partition_cut_aligned_segments(shots, target_size=12, max_size=15, has_xfade=("xfade" in avail_filters))
     shot_starts: list[float] = []
     segment_reports: list[dict[str, Any]] = []
+    seg_cache_hits = 0
 
-    if len(segments) == 1:
-        video_cmd, shot_starts, total_dur = _build_video_timeline_cmd(
-            shots=shots,
-            clip_paths=clip_paths,
-            shot_durations=probed_durations,
-            video_timeline=video_timeline,
+    seg_dir = work_dir / "timeline_segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_paths: list[Path] = []
+    seg_offset = 0.0
+
+    for seg_idx, (s0, s1) in enumerate(segments):
+        seg_out = seg_dir / f"seg_{seg_idx + 1:03d}.mp4"
+        seg_hash_file = seg_dir / f"seg_{seg_idx + 1:03d}.sha256"
+        seg_paths.append(seg_out)
+
+        seg_cmd, local_starts, seg_dur = _build_video_timeline_cmd(
+            shots=shots[s0:s1],
+            clip_paths=clip_paths[s0:s1],
+            shot_durations=probed_durations[s0:s1],
+            video_timeline=seg_out,
             fps=fps,
             style_pack=style_pack,
             avail_filters=avail_filters,
         )
-        planned_cmds.append(video_cmd)
-        if not dry_run:
-            res = _run(video_cmd, timeout=600)
-            if res.returncode != 0:
-                raise RuntimeError(f"Video timeline assembly failed:\n{res.stderr}")
-            total_dur = _probe_clip_duration(video_timeline, fallback=total_dur)
-        segment_reports.append({"segment": 1, "shots": [0, len(shots)], "duration_sec": round(total_dur, 3)})
-    else:
-        seg_dir = work_dir / "timeline_segments"
-        seg_dir.mkdir(parents=True, exist_ok=True)
-        seg_paths: list[Path] = []
-        seg_offset = 0.0
-        for seg_idx, (s0, s1) in enumerate(segments):
-            seg_out = seg_dir / f"seg_{seg_idx + 1:03d}.mp4"
-            seg_paths.append(seg_out)
-            seg_cmd, local_starts, seg_dur = _build_video_timeline_cmd(
-                shots=shots[s0:s1],
-                clip_paths=clip_paths[s0:s1],
-                shot_durations=probed_durations[s0:s1],
-                video_timeline=seg_out,
-                fps=fps,
-                style_pack=style_pack,
-                avail_filters=avail_filters,
-            )
+        seg_key = _compute_segment_cache_key(shots[s0:s1], clip_paths[s0:s1], fps, style_pack)
+        seg_cached = (
+            reuse_cache
+            and not dry_run
+            and seg_out.is_file()
+            and seg_out.stat().st_size > 0
+            and seg_hash_file.is_file()
+            and seg_hash_file.read_text(encoding="utf-8").strip() == seg_key
+        )
+        if seg_cached:
+            seg_cache_hits += 1
+            seg_dur = _probe_clip_duration(seg_out, fallback=seg_dur)
+        else:
             planned_cmds.append(seg_cmd)
             if not dry_run:
                 res = _run(seg_cmd, timeout=600)
                 if res.returncode != 0:
                     raise RuntimeError(f"Video timeline segment {seg_idx + 1} (shots {s0}..{s1}) failed:\n{res.stderr}")
+                seg_hash_file.write_text(seg_key + "\n", encoding="utf-8")
                 seg_dur = _probe_clip_duration(seg_out, fallback=seg_dur)
-            shot_starts.extend(seg_offset + t for t in local_starts)
-            seg_offset += seg_dur
-            segment_reports.append({"segment": seg_idx + 1, "shots": [s0, s1], "duration_sec": round(seg_dur, 3)})
 
+        shot_starts.extend(seg_offset + t for t in local_starts)
+        seg_offset += seg_dur
+        segment_reports.append(
+            {
+                "segment": seg_idx + 1,
+                "shots": [s0, s1],
+                "duration_sec": round(seg_dur, 3),
+                "cached": seg_cached,
+            }
+        )
+
+        if stop_after_seg is not None and stop_after_seg > 0 and (seg_idx + 1) >= stop_after_seg:
+            partial_report = {
+                "status": "stopped_after_seg",
+                "renderer_version": RENDERER_VERSION,
+                "stopped_after_seg": seg_idx + 1,
+                "total_segments": len(segments),
+                "output_master": str(output_master),
+                "shot_count": len(shots),
+                "style_id": style_id,
+                "look_id": look_id,
+                "lut_compiled": str(lut_path) if lut_path else None,
+                "proxies_enabled": use_proxies,
+                "workers": workers,
+                "reuse_cache": reuse_cache,
+                "cache_hits": cache_hits,
+                "cache_misses": cache_misses,
+                "segment_cache_hits": seg_cache_hits,
+                "segments": segment_reports,
+                "estimated_duration_sec": round(seg_offset, 3),
+                "command_count": len(planned_cmds),
+                "commands": planned_cmds if dry_run else None,
+            }
+            if not dry_run:
+                (work_dir / "render_report.json").write_text(json.dumps(partial_report, indent=2) + "\n", encoding="utf-8")
+            return partial_report
+
+    if len(seg_paths) == 1:
+        copy_cmd = [
+            "ffmpeg", "-y", "-i", str(seg_paths[0]),
+            "-c", "copy", "-movflags", "+faststart",
+            str(video_timeline),
+        ]
+        planned_cmds.append(copy_cmd)
+        if not dry_run:
+            res = _run(copy_cmd, timeout=300)
+            if res.returncode != 0:
+                raise RuntimeError(f"Single-segment timeline copy failed:\n{res.stderr}")
+            total_dur = _probe_clip_duration(video_timeline, fallback=seg_offset)
+        else:
+            total_dur = seg_offset
+    else:
         concat_list = seg_dir / "concat_list.txt"
         concat_lines = [f"file '{str(sp.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for sp in seg_paths]
         if not dry_run:
@@ -2582,7 +3401,7 @@ def render_trip(
         if res.returncode != 0:
             raise RuntimeError(f"4-track audio mix failed:\n{res.stderr}")
 
-    # Step 3: Two-pass EBU R128 mastering (-14 LUFS, LRA=9, linear=true)
+    # Step 3: Two-pass EBU R128 mastering (-14 LUFS, LRA=9, TP=-1.2, 48 kHz stereo)
     output_master.parent.mkdir(parents=True, exist_ok=True)
     loudnorm_cmds = _two_pass_loudnorm(mixed_av, output_master, dry_run=dry_run)
     planned_cmds.extend(loudnorm_cmds)
@@ -2594,10 +3413,13 @@ def render_trip(
         "shot_count": len(shots),
         "style_id": style_id,
         "look_id": look_id,
+        "lut_compiled": str(lut_path) if lut_path else None,
+        "proxies_enabled": use_proxies,
         "workers": workers,
         "reuse_cache": reuse_cache,
         "cache_hits": cache_hits,
         "cache_misses": cache_misses,
+        "segment_cache_hits": seg_cache_hits,
         "segments": segment_reports,
         "estimated_duration_sec": round(total_dur, 3),
         "shot_starts_sec": [round(t, 3) for t in shot_starts],
@@ -2611,7 +3433,7 @@ def render_trip(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Deterministic FFmpeg master renderer and QA extractor (v0.2.1).")
+    parser = argparse.ArgumentParser(description="Deterministic FFmpeg master renderer and QA extractor (v0.3.0).")
     parser.add_argument("--edl", help="Path to validated EDL JSON file (used for rendering and EDL-aware --extract-qa).")
     parser.add_argument("--output", "-o", default="./work/trip_master_1080p.mp4", help="Output master MP4 path.")
     parser.add_argument("--work-dir", default="./work", help="Working directory for intermediate clips.")
@@ -2620,7 +3442,10 @@ def main() -> int:
     parser.add_argument("--fps", type=int, default=None, help="Output frame rate (defaults to EDL fps or 30).")
     parser.add_argument("--stabilize", action="store_true", help="Enable 2-pass vidstab stabilization on video clips.")
     parser.add_argument("--workers", type=int, default=1, help="Parallel shot rendering worker count (default: 1).")
-    parser.add_argument("--reuse-cache", action="store_true", help="Reuse unchanged rendered shot_NNN.mp4 clips via content hash.")
+    parser.add_argument("--reuse-cache", action="store_true", help="Reuse unchanged rendered shots and timeline segments via SHA-256 sidecars.")
+    parser.add_argument("--no-proxies", action="store_true", help="Disable 2560px upright photo proxies (read full-resolution stills directly).")
+    parser.add_argument("--no-lut", action="store_true", help="Disable 16-bit 33^3 .cube 3D LUT compilation (apply raw ffmpeg_vf per shot).")
+    parser.add_argument("--stop-after-seg", type=int, default=None, help="Pause cleanly after rendering timeline segment N (resumable with --reuse-cache).")
     parser.add_argument("--dry-run", action="store_true", help="Print planned FFmpeg commands without rendering.")
     parser.add_argument("--extract-qa", help="Path to rendered MP4 to extract QA sheets, transitions, collages, telemetry, and <=60s chunks.")
     args = parser.parse_args()
@@ -2673,6 +3498,9 @@ def main() -> int:
         dry_run=args.dry_run,
         workers=args.workers,
         reuse_cache=args.reuse_cache,
+        use_proxies=not args.no_proxies,
+        use_lut=not args.no_lut,
+        stop_after_seg=args.stop_after_seg,
     )
     print(json.dumps(report, indent=2))
     return 0
