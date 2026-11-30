@@ -15,7 +15,7 @@ description: >-
   TikToks, serialized vertical micro-dramas, or long-form YouTube episodes.
 ---
 
-# Viral animated Shorts and long-form video pipeline (v4.1)
+# Viral animated Shorts and long-form video pipeline (v4.2)
 
 Produce upload-ready animated videos (2D stickman-in-3D or stylized 3D) in two video formats and three production modes:
 
@@ -30,9 +30,9 @@ Read only the reference files needed for your current stage or format so you kee
 | When you are about to... | Read this file | What it gives you |
 | :--- | :--- | :--- |
 | Draft Stage 1 script, dialogue, or YouTube metadata | `references/spoken_english_guide.md`, `../clear-natural-english/SKILL.md`, `references/shot_plan_schema.json` | Spoken English rules, display-vs-TTS separation, complete schema fields |
-| Produce `video_format: "long_form"` (`9:16` drama or `16:9` commentary) | `references/long_form_guide.md` | Multi-act casting, **16:9 Commentary Playbook**, Stage 1.5 Pre-Render LGTM Gate, `episode_context.md` |
+| Produce `video_format: "long_form"` (`9:16` drama or `16:9` commentary) | `references/long_form_guide.md` | Multi-act casting, **16:9 Commentary Playbook**, `scripts/pre_audit_lint.py` (Stage 1.5 deterministic pre-audit check), HTML/Playwright deterministic rig guidance, `episode_context.md` |
 | Generate Stage 2/3 sheets, location plates, or keyframes | `references/sheet_prompt_templates.md` | 3-panel templates (1A to 1E, 2), cast isolation, **Text-Magnet Prop Substitution Table** |
-| Run Stage 4/6 QA or retry a failed shot | `references/qa_rubric.md`, `references/failure_fix_playbook.md` | Pass gates, failure codes (including `SFX_TONE_MISMATCH`, `IMAGE_QUOTA_EXHAUSTED`) |
+| Run Stage 4/6 QA or retry a failed shot | `references/qa_rubric.md`, `references/failure_fix_playbook.md` | Pass gates, deterministic pre-audit and QA failure codes (`SFX_TONE_MISMATCH`, `PACING_SLUGGISH`, `PAUSE_SHARE_HIGH`) |
 | Run multi-video batches, recurring series, Drive delivery, or logs | `references/batch_and_delivery.md` | Coordinator/flash hierarchy, quota wave cap, `<slug>/` Drive rules, 4D dedup, 24-column log |
 
 ## Prerequisites check
@@ -76,45 +76,48 @@ python3 scripts/research_characters.py \
 ### Stage 1: Write the script, build the shot plan, and pass preflight lint
 
 1. **Short-Form:** Draft 95-115 words (34-42s) across 10-14 rapid shots (`<= 3.5s` avg) with a visual gag or tonal shift every 2-3 shots, a cold hook at `0:00`, and a natural `loop_bridge`.
-   - **Long-Form:** Author modular Acts (`acts/act_01.json`..`act_0N.json`), merge with 3-digit shot IDs (`shot_001`..`shot_NNN`), set `ending_style: "cliffhanger"` or `"outro"`, and omit `loop_bridge`. For `16:9` commentary, follow the **16:9 Commentary Playbook** in `references/long_form_guide.md` (`100-115 WPM`, `+6%..+10%` TTS rate, Anchor vs. Skeptical Analyst dynamic, 3-tier visual hierarchy, and optional **Stage 1.5 Pre-Render LGTM Gate** before spending image quota).
+   - **Long-Form:** Author modular Acts (`acts/act_01.json`..`act_0N.json`), merge with 3-digit shot IDs (`shot_001`..`shot_NNN`), set `ending_style: "cliffhanger"` or `"outro"`, and omit `loop_bridge`. For `16:9` commentary, follow the **16:9 Commentary Playbook** in `references/long_form_guide.md` (`140-170 WPM`, `+11%..+14%` TTS rate, flagged `<130` `PACING_SLUGGISH` or `>175` / `>+15%` `PACING_FIREHOSE`, Anchor vs. Skeptical Analyst dynamic, 3-tier visual hierarchy, and the **Stage 1.5 Pre-Render LGTM Gate** before spending image quota).
 2. Compile `<project_dir>/shot_plan.json` matching `references/shot_plan_schema.json`:
    - Keep `dialogue_or_vo` in clean display English (`AWS`, `NPCs`, `1080p`, `911`, `$75,000`, `Pei Xuan`); put phonetic overrides in top-level `tts_pronunciations` (plural acronyms like `NPCs` auto-match from `NPC`) or per-shot `tts_text`. Never leak spaced phonetics (`N P C`) into display text.
    - Lock one verbatim `style_bible` ending with `"unadorned facades, plain empty surfaces, zero letters, zero digits, zero signage"`. Never write `"blank signs"` (`LITERAL_BLANK_SIGN`), and swap text-magnet props using `references/sheet_prompt_templates.md`.
    - Configure captions (`9:16`: `kinetic_keyword`, `86px`, `max_caption_chars: 18`, `caption_margin_v: 420`; `16:9`: `caption_style: "none"` + `captions.srt` CC recommended, or `clean_subtitle` at `62px`, `max_caption_chars: 36`, `caption_margin_v: 116`, `caption_tilt: 0`), `bgm_mood`, `ambience_bed`, and tone-matched `sfx_type` (use Tech/UI cues `ui_tick`, `ui_click`, `data_chime`, `sub_whoosh`, `alert_ping`, `soft_thud` on `16:9` commentary; never cartoon cues).
-3. Run the preflight linter (blocks `TTS_MISREAD` and `LITERAL_BLANK_SIGN`; checks `AI_SLOP_SCRIPT` on dialogue, named dual-hosts, and `packaging` metadata; warns on `TEXT_MAGNET_PROP`, `SFX_TONE_MISMATCH`, and Short/16:9 WPM pacing):
+3. Run the preflight linter (blocks `TTS_MISREAD` and `LITERAL_BLANK_SIGN`; checks `AI_SLOP_SCRIPT` on dialogue, named dual-hosts, and `packaging` metadata; warns on `TEXT_MAGNET_PROP`, `SFX_TONE_MISMATCH`, and Short/16:9 WPM pacing) plus the `<0.2s` Stage 1.5 deterministic pre-audit check:
    ```sh
    python3 scripts/tts_and_captions_v2.py --lint-plan <project_dir>/shot_plan.json --strict-slop
+   python3 scripts/pre_audit_lint.py --plan <project_dir>/shot_plan.json [--html-dir <dir>] [--bbox-json <path>]
    ```
 
 ### Stage 2: Generate sheets, voiceover, captions, and audio stems
 
 1. Generate 16:9 3-panel turnaround sheets (`Front | 3/4 Side | Back`, light-gray studio background, zero held props) using `references/sheet_prompt_templates.md` (Templates 1A to 1E). If an image model blocks a public figure's photo, use the Template 1C trait fallback and inspect side by side against Stage 0.
-2. Synthesize voiceover and captions before animating so clips lock to spoken duration (`tts_and_captions_v2.py` reads top-level `voice`, `rate` [default `+10%` Shorts], `pitch`, `max_caption_chars`, `voice_cast`, `acts`, `post_gap_sec`, and forwards `ambience_bed` into `shot_timings.json`; Shorts fail with `SHORT_OVER_60S` if runtime exceeds `59.0s` unless `--allow-over-60s` is passed):
+2. Synthesize voiceover and captions before animating so clips lock to spoken duration (`tts_and_captions_v2.py` reads top-level `voice`, `rate` [default `+10%` Shorts], `pitch`, `max_caption_chars`, `voice_cast`, `acts`, `post_gap_sec`, and forwards `ambience_bed`, `render_mode`, and `tactile_*` fields into `shot_timings.json`; `--trim-silence` trims Edge-TTS dead air `15ms` lead / `70ms` trail / `30ms` loop, shifts WordBoundaries, logs `pause_share_pct`, and warns on `>=18%` for `16:9`; Shorts fail with `SHORT_OVER_60S` if runtime exceeds `59.0s` unless `--allow-over-60s` is passed):
    ```sh
    # Short-Form (9:16; reads plan.voice, plan.rate, plan.pitch, plan.max_caption_chars; pass --voice to override):
    python3 scripts/tts_and_captions_v2.py \
      --shot-plan <project_dir>/shot_plan.json \
-     --out-dir <project_dir>/audio \
+     --out-dir <project_dir>/audio --trim-silence \
      --caption-style kinetic_keyword \
      --font-size 86 --max-chars 18 --margin-v 420 --keyword-color auto
 
    # Long-Form (multi-voice cast, 16:9 defaults MarginV=116, auto captions.srt + chapters.txt):
    python3 scripts/tts_and_captions_v2.py \
      --shot-plan <project_dir>/shot_plan.json \
-     --out-dir <project_dir>/audio \
+     --out-dir <project_dir>/audio --trim-silence \
      --gap 0.08 --concurrency 4 --max-retries 4 --export-srt
    ```
-3. Generate SFX (auto-reads `ambience_bed` from `shot_timings.json` when `--ambience` is omitted) and BGM stems:
+3. Generate SFX (auto-reads `ambience_bed` from `shot_timings.json` when `--ambience` is omitted) and BGM stems (`retrieve_music.py` auto-scans `/home/antigravity/shorts/shared/music/`; `make_bgm.py` supports `--bpm` [with `epic_story` defaulting to `106 BPM`] and `--chapters-moods` for `0.8s qsin` crossfades and linear `-22 LUFS` per-slice normalization):
    ```sh
    python3 scripts/sfx_engine.py \
      --timings <project_dir>/audio/shot_timings.json \
      --out <project_dir>/audio/sfx_track.wav
 
    # Short-Form BGM (retrieve_music.py or procedural make_bgm.py):
-   python3 scripts/make_bgm.py --mood dramatic_news --duration <total_sec> --out <project_dir>/audio/bgm.wav
+   python3 scripts/make_bgm.py --mood dramatic_news --bpm 106 --duration <total_sec> --out <project_dir>/audio/bgm.wav
 
-   # Long-Form Act-aware procedural score (palace_drama or epic_story):
-   python3 scripts/make_bgm.py --mood epic_story --timings <project_dir>/audio/shot_timings.json --out <project_dir>/audio/bgm.wav
+   # Long-Form Act-aware procedural score (palace_drama, epic_story, or --chapters-moods):
+   python3 scripts/make_bgm.py --mood epic_story --bpm 106 \
+     --chapters-moods "1:tech_pulse,3:cinematic_tension,4:epic_story" \
+     --timings <project_dir>/audio/shot_timings.json --out <project_dir>/audio/bgm.wav
    ```
 
 ### Stage 3: Generate visuals and animate frame-locked clips
@@ -122,13 +125,12 @@ python3 scripts/research_characters.py \
 - Attach only the locked 3-panel sheet(s) (or active `state_sheets` variant) plus optional location plate in natural language order (never `<IMAGE_REF_N>`), append verbatim `style_bible`, and enforce cast-isolation clauses from `references/sheet_prompt_templates.md`.
 - **Short-Form replay loop:** Attach both the character sheet and `scenes/shot_01.png` on the final shot (`dual_anchor_loop: true`). **Long-Form:** Set `dual_anchor_loop: false` and end on a cliffhanger or outro/End-Screen slate.
 - **Mode A (`omni_video`):** Render `360p` drafts with `gemini-api video -m gemini-omni-1.2-flash`. In `hybrid` mode, strip audio (`-an`), trim to exact `shot_timings.json` duration, and save as `clips/<idx:03d>_<shot_id>.mp4`.
-- **Mode B (`keyframe_motion`):** Generate keyframes (`scenes/shot_001.png`..`shot_NNN.png`), inspect with `read_file`, then animate to exact spoken duration with 2x-supersampled presets (`whip_zoom`, `bounce_pop`, `shake_zoom`, `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static_drift`, `static_hold` [zero crop for charts and End-Screen slates], `slow_dolly_in`, `tilt_up`, `tilt_down`):
+- **Mode B (`keyframe_motion`):** Generate keyframes (`scenes/shot_001.png`..`shot_NNN.png`), inspect with `read_file`, then animate to exact spoken duration (`animate_shot_v2.py` uses a zero-zoompan `tpad` fast path on `static_hold`, auto-selects `1x` `veryfast` supersampling on gentle `16:9` moves [`--supersample 1|2`], stamps `bt709` + `1/15360` timescale, and caps `--workers` to `min(2, nproc)` by default; presets: `whip_zoom`, `bounce_pop`, `shake_zoom`, `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static_drift`, `static_hold`, `slow_dolly_in`, `tilt_up`, `tilt_down`):
   ```sh
   python3 scripts/animate_shot_v2.py \
     --timings <project_dir>/audio/shot_timings.json \
     --scenes-dir <project_dir>/scenes \
-    --out-dir <project_dir>/clips \
-    --workers 4 --skip-existing
+    --out-dir <project_dir>/clips --skip-existing
   ```
   For parallel long-form Act workers, add `--act <N> --skip-omni` (and `--fade-out-last` on the final Act when `ending_style == "outro"`).
 
@@ -151,7 +153,7 @@ Audit sampled frames (or Mode B keyframes before animating) alongside Stage 0 po
    ```sh
    python3 scripts/srt_to_ass.py <input.srt> <project_dir>/audio/captions.ass --aspect-ratio 9:16
    ```
-2. Assemble and loudness-normalize (`-14 LUFS`, 24-bit PCM 3-stem mix, single-point BGM speech carve, zero-overlap check; pass `none` for unused stems such as `captions.ass` on `16:9` CC uploads):
+2. Assemble and loudness-normalize (`-14 LUFS`, 24-bit PCM 3-stem mix, single-point BGM speech carve; `assemble_short.sh` defaults `SHORTS_DUCK_RELEASE_MS=220`, `SHORTS_TARGET_TP=-1.5` for linear loudnorm keeping post-AAC `TP <= -1.0 dBTP`, BT.709 color tags, and `-movflags +faststart`; pass `none` for unused stems such as `captions.ass` on `16:9` CC uploads):
    ```sh
    SHORTS_VO_CLARITY=1 SHORTS_BGM_GAIN_DB=-15 \
    bash scripts/assemble_short.sh \

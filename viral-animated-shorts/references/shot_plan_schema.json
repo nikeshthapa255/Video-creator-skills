@@ -100,7 +100,7 @@
     },
     "rate": {
       "type": "string",
-      "description": "Optional default TTS speech rate for single-voice plans (e.g., '+10%' for Shorts, '+8%' for 16:9 commentary)."
+      "description": "Optional default TTS speech rate for single-voice plans (e.g., '+10%' for Shorts, '+11%' to '+14%' for 16:9 commentary)."
     },
     "pitch": {
       "type": "string",
@@ -118,7 +118,7 @@
           },
           "rate": {
             "type": "string",
-            "description": "Speech rate offset such as '+14%' or '+8%'."
+            "description": "Speech rate offset such as '+12%' or '+14%'."
           },
           "pitch": {
             "type": "string",
@@ -396,6 +396,10 @@
             "enum": ["omni_video", "keyframe_motion"],
             "description": "Optional per-shot override when top-level production_mode is hybrid."
           },
+          "render_mode": {
+            "type": "string",
+            "description": "Optional per-shot renderer tag forwarded by tts_and_captions_v2.py (e.g., 'keyframe_motion', 'html_playwright', 'omni_video', 'chart_programmatic')."
+          },
           "shot_role": {
             "type": "string",
             "enum": ["establishing", "dialogue", "action", "reaction", "insert", "cliffhanger", "end_screen"],
@@ -558,6 +562,20 @@
             "maximum": 1.0,
             "default": 0.5,
             "description": "Stereo pan placement for SFX cue (0.0 = left, 0.5 = center, 1.0 = right)."
+          },
+          "tactile_sfx": {
+            "type": "string",
+            "description": "Optional secondary tactile SFX cue forwarded by tts_and_captions_v2.py (e.g., 'sub_impact', 'ui_tick', 'ui_click')."
+          },
+          "tactile_offset_sec": {
+            "type": "number",
+            "default": 0.0,
+            "description": "Optional timing offset in seconds for tactile_sfx."
+          },
+          "tactile_gain_db": {
+            "type": "number",
+            "default": -6.0,
+            "description": "Optional gain in dB for tactile_sfx."
           },
           "negative_constraints": { "type": "string" },
           "chain_from_prev_last_frame": { "type": "boolean", "default": false },

@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_SHARED_MUSIC_DIR = Path("/home/antigravity/shorts/shared/music")
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".ogg", ".flac"}
 
 MOODS = (
@@ -214,6 +215,8 @@ def run_make_bgm_fallback(
     duration: float,
     raw_wav: Path,
     timings: Optional[str] = None,
+    bpm: int = 0,
+    chapters_moods: str = "",
 ) -> Path:
     make_bgm = SCRIPT_DIR / "make_bgm.py"
     if not make_bgm.exists():
@@ -227,6 +230,10 @@ def run_make_bgm_fallback(
     ]
     if timings:
         cmd.extend(["--timings", str(timings)])
+    if bpm > 0:
+        cmd.extend(["--bpm", str(bpm)])
+    if chapters_moods:
+        cmd.extend(["--chapters-moods", chapters_moods])
     subprocess.run(
         cmd,
         check=True,
@@ -348,6 +355,12 @@ def main() -> int:
         default="",
         help="Optional shot_timings.json forwarded to make_bgm.py fallback for Act-aware long-form scoring.",
     )
+    parser.add_argument("--bpm", type=int, default=0, help="Override BPM forwarded to make_bgm.py fallback.")
+    parser.add_argument(
+        "--chapters-moods",
+        default="",
+        help="Per-act mood schedule forwarded to make_bgm.py (e.g. '1:tech_pulse,3:cinematic_tension,4:epic_story').",
+    )
     parser.add_argument("--track-file", default="", help="Explicit local instrumental audio file path.")
     parser.add_argument("--url", default="", help="Explicit HTTP/HTTPS URL to an instrumental audio file (cached).")
     parser.add_argument(
@@ -380,6 +393,7 @@ def main() -> int:
     selected_source = ""
     selected_detail = ""
     raw_path: Optional[Path] = None
+    chapters_moods_arg = args.chapters_moods.strip()
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -403,8 +417,8 @@ def main() -> int:
             except Exception as exc:
                 print(f"Warning: failed to download --url ({exc}); falling back to the next music source.", file=sys.stderr)
 
-        # 3. Local royalty-free library match (--library-dir and/or $SHORTS_MUSIC_DIR)
-        if raw_path is None:
+        # 3. Local royalty-free library match (--library-dir, $SHORTS_MUSIC_DIR, and DEFAULT_SHARED_MUSIC_DIR)
+        if raw_path is None and not chapters_moods_arg:
             lib_dirs: List[Path] = []
             if args.library_dir:
                 lib_dirs.append(Path(args.library_dir))
@@ -413,6 +427,8 @@ def main() -> int:
                 for p in env_dir.split(os.pathsep):
                     if p.strip():
                         lib_dirs.append(Path(p.strip()))
+            if DEFAULT_SHARED_MUSIC_DIR.is_dir():
+                lib_dirs.append(DEFAULT_SHARED_MUSIC_DIR)
             matched = find_local_library_track(lib_dirs, args.mood, args.query)
             if matched is not None:
                 raw_path = matched
@@ -420,7 +436,7 @@ def main() -> int:
                 selected_detail = str(matched.resolve())
 
         # 4. Optional Pixabay / Freesound royalty-free API search
-        if raw_path is None:
+        if raw_path is None and not chapters_moods_arg:
             api_hit = try_optional_api_search(args.mood, args.query, cache_dir)
             if api_hit is not None:
                 raw_path, selected_source, selected_detail = api_hit
@@ -429,9 +445,23 @@ def main() -> int:
         if raw_path is None:
             fallback_wav = tmp_dir / f"fallback_{args.mood}.wav"
             timings_arg = args.timings.strip() or None
-            raw_path = run_make_bgm_fallback(args.mood, args.duration, fallback_wav, timings=timings_arg)
+            raw_path = run_make_bgm_fallback(
+                args.mood,
+                args.duration,
+                fallback_wav,
+                timings=timings_arg,
+                bpm=args.bpm,
+                chapters_moods=chapters_moods_arg,
+            )
             selected_source = "procedural_make_bgm"
-            selected_detail = f"make_bgm.py --mood {args.mood}" + (f" --timings {timings_arg}" if timings_arg else "")
+            detail_parts = [f"make_bgm.py --mood {args.mood}"]
+            if timings_arg:
+                detail_parts.append(f"--timings {timings_arg}")
+            if args.bpm > 0:
+                detail_parts.append(f"--bpm {args.bpm}")
+            if chapters_moods_arg:
+                detail_parts.append(f"--chapters-moods {chapters_moods_arg}")
+            selected_detail = " ".join(detail_parts)
 
         pp_meta = postprocess_bgm(
             raw_path=raw_path,

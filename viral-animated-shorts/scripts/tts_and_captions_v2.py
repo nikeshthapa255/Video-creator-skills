@@ -1259,7 +1259,7 @@ def lint_plan_pacing_and_sfx(plan: Dict) -> List[Dict[str, str]]:
             })
 
     if video_format == "long_form" and script_genre == "commentary" and aspect_ratio == "16:9":
-        # Check TTS rates > +12%
+        # Check TTS rates > +15%
         rates_to_check: List[Tuple[str, Any]] = []
         if plan.get("rate") is not None:
             rates_to_check.append(("plan.rate", plan.get("rate")))
@@ -1283,24 +1283,31 @@ def lint_plan_pacing_and_sfx(plan: Dict) -> List[Dict[str, str]]:
 
         for loc, raw_r in rates_to_check:
             pct = _parse_rate_percent(raw_r)
-            if pct is not None and pct > 12.0:
+            if pct is not None and pct > 15.0:
                 warnings.append({
                     "code": "PACING_FIREHOSE",
                     "location": loc,
                     "match": str(raw_r).strip(),
-                    "hint": "16:9 commentary TTS rate exceeds +12% (firehose risk); keep between +6% and +10%.",
+                    "hint": "16:9 commentary TTS rate exceeds +15% (firehose risk); keep between +11% and +14%.",
                 })
 
         target_dur = plan.get("target_duration_sec")
         if isinstance(target_dur, (int, float)) and target_dur > 0:
             display_words = sum(len(str(s.get("dialogue_or_vo", "") or "").split()) for s in shots)
             wpm = display_words / (float(target_dur) / 60.0)
-            if wpm > 130.0:
+            if wpm > 175.0:
                 warnings.append({
                     "code": "PACING_FIREHOSE",
                     "location": "plan",
                     "match": f"{wpm:.0f} WPM ({display_words} words / {target_dur:.0f}s)",
-                    "hint": "16:9 commentary display pace exceeds 130 WPM; target 100-115 WPM (~300 words/3m, ~525 words/5m) and move caveats to packaging.md.",
+                    "hint": "16:9 commentary display pace exceeds 175 WPM; target 140-170 WPM for crisp technical delivery.",
+                })
+            elif wpm < 130.0:
+                warnings.append({
+                    "code": "PACING_SLUGGISH",
+                    "location": "plan",
+                    "match": f"{wpm:.0f} WPM ({display_words} words / {target_dur:.0f}s)",
+                    "hint": "16:9 commentary display pace is below 130 WPM; target 140-170 WPM to prevent mid-video drop-off.",
                 })
 
     return warnings
@@ -2287,10 +2294,89 @@ async def synth_shot_edge_tts(
     raise RuntimeError(f"Failed to synthesize {mp3_path.name} after {max_retries + 1} attempts: {last_exc}") from last_exc
 
 
+async def trim_wav_silence_async(
+    wav_path: Path,
+    spoken_words: List[Dict[str, Any]],
+    lead_pad_sec: float = 0.015,
+    trail_pad_sec: float = 0.070,
+    silence_thresh: str = "-45dB",
+) -> Tuple[float, float, List[Dict[str, Any]]]:
+    """Trim leading and trailing silence from wav_path and shift spoken_words timestamps by lead_trim_sec."""
+    raw_dur = probe_audio_duration(wav_path)
+    lead_trim_sec = 0.0
+    lead_wav = wav_path.with_name(f"{wav_path.stem}.lead.wav")
+    trim_wav = wav_path.with_name(f"{wav_path.stem}.trim.wav")
+    try:
+        # Step 1: Trim leading silence with plosive guard
+        lead_af = (
+            f"silenceremove=start_periods=1:start_duration=0"
+            f":start_threshold={silence_thresh}:start_silence={lead_pad_sec:.4f}:detection=peak"
+        )
+        proc1 = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(wav_path),
+            "-af", lead_af,
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(lead_wav),
+        )
+        rc1 = await proc1.wait()
+        if rc1 != 0 or not lead_wav.exists():
+            return raw_dur, 0.0, spoken_words
+        lead_dur = probe_audio_duration(lead_wav)
+        if lead_dur <= 0.05:
+            return raw_dur, 0.0, spoken_words
+        lead_trim_sec = max(0.0, raw_dur - lead_dur)
+
+        # Step 2: Trim trailing silence via reverse + silenceremove + tiny 4ms fade + reverse + tiny 4ms fade
+        trail_af = (
+            f"areverse,"
+            f"silenceremove=start_periods=1:start_duration=0"
+            f":start_threshold={silence_thresh}:start_silence={trail_pad_sec:.4f}:detection=peak,"
+            f"afade=t=in:st=0:d=0.004,"
+            f"areverse,"
+            f"afade=t=in:st=0:d=0.004"
+        )
+        proc2 = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(lead_wav),
+            "-af", trail_af,
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(trim_wav),
+        )
+        rc2 = await proc2.wait()
+        if rc2 != 0 or not trim_wav.exists():
+            return raw_dur, 0.0, spoken_words
+        dur = probe_audio_duration(trim_wav)
+        if dur <= 0.05:
+            return raw_dur, 0.0, spoken_words
+
+        os.replace(trim_wav, wav_path)
+        shifted_words: List[Dict[str, Any]] = []
+        max_start = max(0.0, dur - 0.04)
+        for w in spoken_words:
+            nw = dict(w)
+            nw["start_sec"] = round(max(0.0, min(max_start, float(w["start_sec"]) - lead_trim_sec)), 4)
+            nw["end_sec"] = round(max(nw["start_sec"] + 0.04, min(dur, float(w["end_sec"]) - lead_trim_sec)), 4)
+            shifted_words.append(nw)
+        return dur, lead_trim_sec, shifted_words
+    finally:
+        for tmp_p in (lead_wav, trim_wav):
+            if tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except OSError:
+                    pass
+
+
 async def synthesize_all_shots_async(
     jobs: List[Dict[str, Any]],
     concurrency: int = DEFAULT_CONCURRENCY,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    trim_silence: bool = False,
+    lead_pad_sec: float = 0.015,
+    trail_pad_sec: float = 0.070,
+    loop_end_trail_pad_sec: float = 0.030,
+    silence_thresh: str = "-45dB",
 ) -> Dict[int, Dict[str, Any]]:
     """Synthesize all shots concurrently with bounded semaphore + ffmpeg 48kHz stereo WAV decode."""
     sem = asyncio.Semaphore(max(1, concurrency))
@@ -2312,7 +2398,7 @@ async def synthesize_all_shots_async(
             rc = await proc.wait()
             if rc != 0:
                 raise RuntimeError(f"ffmpeg silent wav failed for {job['shot_id']} (rc={rc})")
-            results[idx] = {"spoken_words": [], "dur": silent_dur}
+            results[idx] = {"spoken_words": [], "dur": silent_dur, "lead_trim_sec": 0.0}
             return
 
         async with sem:
@@ -2334,8 +2420,21 @@ async def synthesize_all_shots_async(
         rc = await proc.wait()
         if rc != 0:
             raise RuntimeError(f"ffmpeg decode failed for {job['shot_id']} (rc={rc})")
-        dur = probe_audio_duration(wav_path)
-        results[idx] = {"spoken_words": spoken_words, "dur": dur}
+
+        lead_trim_sec = 0.0
+        if trim_silence:
+            eff_trail = loop_end_trail_pad_sec if job.get("is_loop_end") else trail_pad_sec
+            dur, lead_trim_sec, spoken_words = await trim_wav_silence_async(
+                wav_path=wav_path,
+                spoken_words=spoken_words,
+                lead_pad_sec=lead_pad_sec,
+                trail_pad_sec=eff_trail,
+                silence_thresh=silence_thresh,
+            )
+        else:
+            dur = probe_audio_duration(wav_path)
+
+        results[idx] = {"spoken_words": spoken_words, "dur": dur, "lead_trim_sec": round(lead_trim_sec, 4)}
 
     await asyncio.gather(*(_worker(job) for job in jobs))
     return results
@@ -2681,6 +2780,10 @@ def run_synthesis(args: argparse.Namespace, plan: Dict) -> int:
                 "pitch": shot_pitch,
                 "speaker_keyword_color": sp_kw_color,
                 "duration_sec": float(shot.get("duration_sec", 2.0)),
+                "is_loop_end": (
+                    idx == len(shots) - 1
+                    and str(plan.get("ending_style") or "").strip().lower() in ("replay_loop", "loop")
+                ),
                 "mp3_path": tmp_dir / f"{idx:04d}_{sid}.mp3",
                 "wav_path": tmp_dir / f"{idx:04d}_{sid}.wav",
             })
@@ -2690,6 +2793,10 @@ def run_synthesis(args: argparse.Namespace, plan: Dict) -> int:
                 jobs,
                 concurrency=args.concurrency,
                 max_retries=args.max_retries,
+                trim_silence=bool(getattr(args, "trim_silence", False)),
+                lead_pad_sec=float(getattr(args, "lead_pad_sec", 0.015)),
+                trail_pad_sec=float(getattr(args, "trail_pad_sec", 0.070)),
+                loop_end_trail_pad_sec=float(getattr(args, "loop_end_trail_pad_sec", 0.030)),
             )
         )
 
@@ -2778,7 +2885,19 @@ def run_synthesis(args: argparse.Namespace, plan: Dict) -> int:
                 "sfx_gain_db": float(shot.get("sfx_gain_db", -3.0)),
                 "dialogue_or_vo": display_text,
             }
-            for opt_key in ("production_mode", "bgm_cue", "bgm_drop_sec", "sfx_pan", "focal_anchor", "fade_in", "fade_out"):
+            for opt_key in (
+                "production_mode",
+                "render_mode",
+                "bgm_cue",
+                "bgm_drop_sec",
+                "sfx_pan",
+                "tactile_sfx",
+                "tactile_offset_sec",
+                "tactile_gain_db",
+                "focal_anchor",
+                "fade_in",
+                "fade_out",
+            ):
                 if opt_key in shot and shot[opt_key] is not None:
                     timing_entry[opt_key] = shot[opt_key]
             if tts_spoken_text and tts_spoken_text != display_text:
@@ -2802,6 +2921,25 @@ def run_synthesis(args: argparse.Namespace, plan: Dict) -> int:
         )
 
     total_dur = round(cursor, 4)
+    sd_res = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-i", str(vo_wav),
+            "-af", "silencedetect=noise=-40dB:d=0.15",
+            "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    pause_sec = sum(float(m) for m in re.findall(r"silence_duration:\s*([0-9.]+)", sd_res.stderr or ""))
+    pause_share_pct = round(100.0 * pause_sec / max(0.001, total_dur), 2)
+    if aspect_ratio == "16:9" and pause_share_pct >= 18.0:
+        print(
+            f"WARNING [PAUSE_SHARE_HIGH] voiceover.wav pause share is {pause_share_pct:.2f}% "
+            f"({pause_sec:.2f}s / {total_dur:.2f}s >= 18.0%); consider --trim-silence or tighter post_gap_sec.",
+            file=sys.stderr,
+        )
+
     avg_shot_len = round(total_dur / max(1, len(shot_timings)), 3)
     act_summaries = build_act_summaries(shot_timings, plan=plan)
     timings_payload: Dict[str, Any] = {
@@ -2811,6 +2949,7 @@ def run_synthesis(args: argparse.Namespace, plan: Dict) -> int:
         "voice": default_voice,
         "voice_cast": resolved_cast_used,
         "total_duration_sec": total_dur,
+        "pause_share_pct": pause_share_pct,
         "shot_count": len(shot_timings),
         "avg_shot_length_sec": avg_shot_len,
         "acts": act_summaries,
@@ -3035,6 +3174,29 @@ def main() -> int:
         action="store_true",
         help="Skip AI_SLOP_SCRIPT narration warnings.",
     )
+    parser.add_argument(
+        "--trim-silence",
+        action="store_true",
+        help="Trim leading/trailing TTS silence per shot and shift WordBoundary timestamps accordingly.",
+    )
+    parser.add_argument(
+        "--lead-pad-sec",
+        type=float,
+        default=0.015,
+        help="Leading plosive guard padding in seconds when --trim-silence is enabled (default: 0.015).",
+    )
+    parser.add_argument(
+        "--trail-pad-sec",
+        type=float,
+        default=0.070,
+        help="Trailing silence padding in seconds when --trim-silence is enabled (default: 0.070).",
+    )
+    parser.add_argument(
+        "--loop-end-trail-pad-sec",
+        type=float,
+        default=0.030,
+        help="Trailing silence padding for final shot of replay_loop plans when --trim-silence is enabled (default: 0.030).",
+    )
     args = parser.parse_args()
 
     if args.max_chars is not None and args.max_chars < 1:
@@ -3049,6 +3211,8 @@ def main() -> int:
         parser.error("--concurrency must be >= 1")
     if args.max_retries < 0:
         parser.error("--max-retries must be >= 0")
+    if args.lead_pad_sec < 0 or args.trail_pad_sec < 0 or args.loop_end_trail_pad_sec < 0:
+        parser.error("--lead-pad-sec, --trail-pad-sec, and --loop-end-trail-pad-sec must be >= 0")
 
     if args.lint_metadata:
         meta_path = Path(args.lint_metadata)

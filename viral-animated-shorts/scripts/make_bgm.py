@@ -15,7 +15,7 @@ Supported moods (8 total):
     comedy_quirk      (default 116 BPM): playful staccato marimba plucks, bouncy bass
   Long-Form Act-aware moods (2):
     palace_drama      (default  84 BPM): 5-Act D Yu Pentatonic guzheng, bowed erhu, palace drone, dagu drums & gong
-    epic_story        (default  92 BPM): cinematic Act-aware narrative score (dark drone, rhythmic pulse, soaring strings, epilogue resolve)
+    epic_story        (default 106 BPM): cinematic Act-aware narrative score (dark drone, rhythmic pulse, soaring strings, epilogue resolve)
 
 Examples:
   python3 make_bgm.py --mood dramatic_news --duration 40 --out audio/bgm.wav
@@ -30,7 +30,9 @@ import json
 import math
 import random
 import re
+import subprocess
 import sys
+import tempfile
 import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -110,7 +112,7 @@ MOOD_CONFIGS: Dict[str, Dict[str, Any]] = {
         "engine": "palace_drama",
     },
     "epic_story": {
-        "bpm": 92,
+        "bpm": 106,
         "engine": "epic_story",
     },
 }
@@ -2145,6 +2147,226 @@ def _render_longform_stdlib(
 
 
 # =============================================================================
+# Per-Chapter Mood Crossfading (--chapters-moods)
+# =============================================================================
+
+def _parse_chapters_moods_schedule(
+    raw_spec: str,
+    acts: List[Tuple[int, float, float]],
+) -> List[Tuple[float, str]]:
+    """Parse '1:tech_pulse,3:cinematic_tension,4:epic_story' into sorted [(start_sec, mood), ...]."""
+    act_starts: Dict[int, float] = {int(a_num): float(a_s) for a_num, a_s, _ in acts}
+    entries: List[Tuple[int, float, str]] = []
+    for raw_item in raw_spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"Invalid --chapters-moods entry '{item}'; expected '<act_num>:<mood>'")
+        act_part, mood_part = item.split(":", 1)
+        act_num = parse_act_value(act_part.strip())
+        if act_num is None:
+            raise ValueError(f"Invalid act number '{act_part}' in --chapters-moods")
+        if act_num not in act_starts:
+            raise ValueError(
+                f"Act {act_num} from --chapters-moods not found in timings acts ({sorted(act_starts)})"
+            )
+        mood = mood_part.strip()
+        if mood not in MOOD_CONFIGS:
+            raise ValueError(
+                f"Unknown mood '{mood}' in --chapters-moods (choices: {sorted(MOOD_CONFIGS)})"
+            )
+        entries.append((act_num, act_starts[act_num], mood))
+
+    if not entries:
+        raise ValueError("--chapters-moods did not contain any valid '<act_num>:<mood>' entries")
+
+    entries.sort(key=lambda x: (x[1], x[0]))
+    deduped: List[Tuple[float, str]] = []
+    for _, start_sec, mood in entries:
+        if deduped and abs(deduped[-1][0] - start_sec) < 1e-4:
+            deduped[-1] = (start_sec, mood)
+        else:
+            deduped.append((start_sec, mood))
+    return deduped
+
+
+def _measure_ebur128_integrated_lufs(wav_path: Path) -> Optional[float]:
+    res = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-i", str(wav_path),
+            "-af", "ebur128=framelog=quiet",
+            "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    matches = re.findall(r"Integrated loudness:\s*\n\s*I:\s*([-+]?\d+(?:\.\d+)?)\s*LUFS", res.stderr or "")
+    if not matches:
+        return None
+    try:
+        val = float(matches[-1])
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val <= -70.0:
+        return None
+    return val
+
+
+def _render_chapters_moods_crossfade(
+    args: argparse.Namespace,
+    meta: Dict[str, Any],
+    bpm: int,
+    out_path: Path,
+) -> int:
+    """Synthesize distinct mood beds at locked BPM, normalize linearly, and acrossfade at chapter boundaries."""
+    if not args.timings:
+        raise ValueError("--chapters-moods requires --timings <shot_timings.json>")
+
+    duration = float(meta["duration"])
+    acts: List[Tuple[int, float, float]] = meta["acts"]
+    schedule = _parse_chapters_moods_schedule(args.chapters_moods.strip(), acts)
+    xf = max(0.05, float(args.crossfade_sec))
+    target_lufs = float(args.target_lufs)
+
+    # Build contiguous windows covering [0.0, duration]
+    windows: List[Tuple[float, float, str]] = []
+    first_start, first_mood = schedule[0]
+    if first_start > 1e-4:
+        windows.append((0.0, first_start, first_mood))
+    for i, (s_t, mood) in enumerate(schedule):
+        e_t = schedule[i + 1][0] if i + 1 < len(schedule) else duration
+        if e_t > s_t + 0.02:
+            windows.append((s_t, e_t, mood))
+    if not windows:
+        windows = [(0.0, duration, schedule[0][1])]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        mood_files: Dict[str, Path] = {}
+
+        # Synthesize each distinct mood once at single locked BPM + --timings (preserves drop_out dips)
+        for mood in sorted({m for _, _, m in windows}):
+            m_wav = tmp_dir / f"mood_{mood}.wav"
+            cmd = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--mood", mood,
+                "--duration", f"{duration:.3f}",
+                "--timings", str(args.timings),
+                "--bpm", str(bpm),
+                "--seed", str(args.seed),
+                "--out", str(m_wav),
+            ]
+            if args.speech_eq:
+                cmd.append("--speech-eq")
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+            mood_files[mood] = m_wav
+
+        if len(windows) == 1:
+            only_src = mood_files[windows[0][2]]
+            measured = _measure_ebur128_integrated_lufs(only_src)
+            af_parts: List[str] = []
+            if measured is not None:
+                gain_db = max(-24.0, min(24.0, target_lufs - measured))
+                af_parts.append(f"volume={gain_db:.3f}dB")
+            fo_dur = min(0.60, duration * 0.4)
+            fo_start = max(0.0, duration - fo_dur)
+            af_parts.append(f"afade=t=out:st={fo_start:.3f}:d={fo_dur:.3f}:curve=qsin")
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(only_src),
+                    "-af", ",".join(af_parts),
+                    "-t", f"{duration:.3f}",
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(out_path),
+                ],
+                check=True,
+            )
+            print(
+                f"Generated chapter-scored BGM ({bpm} BPM, {duration:.2f}s, 1 window: {windows[0][2]}) -> {out_path}"
+            )
+            return 0
+
+        # Slice each window with half = xf / 2.0 overlap and linear LUFS normalization
+        half = xf / 2.0
+        seg_paths: List[Path] = []
+        actual_xfs: List[float] = []
+        prev_end_ext = 0.0
+        for idx, (w_s, w_e, mood) in enumerate(windows):
+            s_ext = 0.0 if idx == 0 else max(0.0, w_s - half)
+            e_ext = duration if idx == len(windows) - 1 else min(duration, w_e + half)
+            seg_dur = max(0.10, e_ext - s_ext)
+            seg_raw = tmp_dir / f"seg_{idx:02d}_raw.wav"
+            seg_norm = tmp_dir / f"seg_{idx:02d}.wav"
+
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{s_ext:.4f}",
+                    "-t", f"{seg_dur:.4f}",
+                    "-i", str(mood_files[mood]),
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(seg_raw),
+                ],
+                check=True,
+            )
+            measured = _measure_ebur128_integrated_lufs(seg_raw)
+            if measured is not None:
+                gain_db = max(-24.0, min(24.0, target_lufs - measured))
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-i", str(seg_raw),
+                        "-af", f"volume={gain_db:.3f}dB",
+                        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                        str(seg_norm),
+                    ],
+                    check=True,
+                )
+            else:
+                seg_norm = seg_raw
+            seg_paths.append(seg_norm)
+            if idx > 0:
+                overlap = max(0.02, min(prev_end_ext - s_ext, seg_dur * 0.45))
+                actual_xfs.append(overlap)
+            prev_end_ext = e_ext
+
+        # Chain acrossfade=d={xf}:c1=qsin:c2=qsin across all windows + 0.60s qsin tail fade
+        ffmpeg_cmd: List[str] = ["ffmpeg", "-y", "-v", "error"]
+        for sp in seg_paths:
+            ffmpeg_cmd.extend(["-i", str(sp)])
+
+        fc_parts: List[str] = []
+        cur_label = "[0:a]"
+        for idx in range(1, len(seg_paths)):
+            out_label = f"[xf{idx}]"
+            d_xf = actual_xfs[idx - 1]
+            fc_parts.append(f"{cur_label}[{idx}:a]acrossfade=d={d_xf:.3f}:c1=qsin:c2=qsin{out_label}")
+            cur_label = out_label
+
+        fo_dur = min(0.60, duration * 0.4)
+        fo_start = max(0.0, duration - fo_dur)
+        fc_parts.append(f"{cur_label}afade=t=out:st={fo_start:.3f}:d={fo_dur:.3f}:curve=qsin[outa]")
+
+        ffmpeg_cmd.extend([
+            "-filter_complex", ";".join(fc_parts),
+            "-map", "[outa]",
+            "-t", f"{duration:.3f}",
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(out_path),
+        ])
+        subprocess.run(ffmpeg_cmd, check=True)
+
+    win_desc = ", ".join(f"{m}({s:.1f}-{e:.1f}s)" for s, e, m in windows)
+    print(f"Generated chapter-scored BGM ({bpm} BPM, {duration:.2f}s, {win_desc}) -> {out_path}")
+    return 0
+
+
+# =============================================================================
 # CLI Entrypoint
 # =============================================================================
 
@@ -2172,6 +2394,23 @@ def main() -> int:
     parser.add_argument("--bpm", type=int, default=0, help="Override mood default BPM.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42).")
     parser.add_argument(
+        "--chapters-moods",
+        default="",
+        help="Per-act mood schedule crossfaded at chapter boundaries (e.g. '1:tech_pulse,3:cinematic_tension,4:epic_story').",
+    )
+    parser.add_argument(
+        "--crossfade-sec",
+        type=float,
+        default=0.80,
+        help="Crossfade duration in seconds between --chapters-moods windows (default: 0.80).",
+    )
+    parser.add_argument(
+        "--target-lufs",
+        type=float,
+        default=-22.0,
+        help="Linear integrated LUFS target per --chapters-moods window (default: -22.0).",
+    )
+    parser.add_argument(
         "--speech-eq",
         action="store_true",
         default=False,
@@ -2193,6 +2432,9 @@ def main() -> int:
     bgm_cues = meta["bgm_cues"]
     bpm = args.bpm if args.bpm > 0 else int(MOOD_CONFIGS[args.mood]["bpm"])
     out_path = Path(args.out)
+
+    if args.chapters_moods.strip():
+        return _render_chapters_moods_crossfade(args, meta, bpm, out_path)
 
     if args.mood == "palace_drama":
         if HAS_NUMPY:

@@ -34,6 +34,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -49,6 +50,8 @@ ASPECT_DIMS: dict[str, tuple[int, int, int, int]] = {
     "9:16": (2160, 3840, 1080, 1920),
     "16:9": (3840, 2160, 1920, 1080),
 }
+
+GENTLE_1X_MOTIONS = frozenset({"static_drift", "slow_dolly_in"})
 
 PRESETS = (
     "whip_zoom",
@@ -97,11 +100,13 @@ class ShotPlan:
     production_mode: str = ""
 
 
-def resolve_dimensions(aspect_ratio: str) -> tuple[int, int, int, int]:
+def resolve_dimensions(aspect_ratio: str, supersample: int = 2) -> tuple[int, int, int, int]:
     """Return (work_w, work_h, out_w, out_h) for the given aspect ratio."""
     if aspect_ratio not in ASPECT_DIMS:
         raise ValueError(f"Unsupported aspect ratio '{aspect_ratio}'. Expected one of: {', '.join(ASPECT_DIMS)}")
-    return ASPECT_DIMS[aspect_ratio]
+    _, _, out_w, out_h = ASPECT_DIMS[aspect_ratio]
+    scale = 1 if supersample == 1 else 2
+    return out_w * scale, out_h * scale, out_w, out_h
 
 
 def resolve_motion(motion: str) -> str:
@@ -272,31 +277,40 @@ def animate_single(
     exact_frames: int = 0,
     aspect_ratio: str = "9:16",
     focal_anchor: str = "center",
+    supersample: Optional[int] = None,
 ) -> int:
     if not image_path.exists():
         raise FileNotFoundError(f"Keyframe not found: {image_path}")
     motion = resolve_motion(motion)
     focal_anchor = resolve_focal_anchor(focal_anchor)
-    work_w, work_h, out_w, out_h = resolve_dimensions(aspect_ratio)
+    eff_ss = supersample if supersample in (1, 2) else (1 if (aspect_ratio == "16:9" and motion in GENTLE_1X_MOTIONS) else 2)
+    work_w, work_h, out_w, out_h = resolve_dimensions(aspect_ratio, supersample=eff_ss)
     warn_aspect_ratio_mismatch(image_path, aspect_ratio, out_w, out_h)
 
     frames = exact_frames if exact_frames > 0 else max(1, int(round(duration * fps)))
-    z_expr, x_expr, y_expr = build_zoompan_expr(
-        motion,
-        frames,
-        work_w=work_w,
-        work_h=work_h,
-        fps=fps,
-        focal_anchor=focal_anchor,
-    )
-
-    filters = [
-        f"scale={work_w}:{work_h}:force_original_aspect_ratio=increase",
-        f"crop={work_w}:{work_h}",
-        "setsar=1",
-        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s={work_w}x{work_h}:fps={fps}",
-        f"scale={out_w}:{out_h}:flags=lanczos",
-    ]
+    if motion == "static_hold":
+        filters = [
+            f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos:out_color_matrix=bt709",
+            f"crop={out_w}:{out_h}",
+            "setsar=1",
+            f"tpad=stop_mode=clone:stop={max(0, frames - 1)}",
+        ]
+    else:
+        z_expr, x_expr, y_expr = build_zoompan_expr(
+            motion,
+            frames,
+            work_w=work_w,
+            work_h=work_h,
+            fps=fps,
+            focal_anchor=focal_anchor,
+        )
+        filters = [
+            f"scale={work_w}:{work_h}:force_original_aspect_ratio=increase",
+            f"crop={work_w}:{work_h}",
+            "setsar=1",
+            f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s={work_w}x{work_h}:fps={fps}",
+            f"scale={out_w}:{out_h}:flags=lanczos:out_color_matrix=bt709" if eff_ss != 1 else "scale=out_color_matrix=bt709",
+        ]
     if flash_in or fade_in or fade_out:
         filters.append("setpts=PTS-STARTPTS")
     if flash_in:
@@ -313,14 +327,18 @@ def animate_single(
         filters.append(f"fade=t=out:s={fade_start_frame}:n={fade_out_frames}")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    preset = "veryfast" if (os.cpu_count() or 1) <= 2 else "fast"
     # Feed single still image (no -loop 1) so zoompan emits exactly `frames` frames with zero frame-1 reset jump
     cmd = [
         "ffmpeg", "-y", "-v", "error",
+        "-framerate", str(fps),
         "-i", str(image_path),
         "-vf", ",".join(filters),
         "-frames:v", str(frames),
         "-r", str(fps),
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-video_track_timescale", "15360",
+        "-c:v", "libx264", "-preset", preset, "-crf", "18", "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
         "-an",
         str(out_path),
     ]
@@ -460,6 +478,7 @@ def render_plan(
     skip_existing: bool,
     aspect_ratio: str = "9:16",
     focal_anchor_override: Optional[str] = None,
+    supersample: Optional[int] = None,
 ) -> str:
     out_mp4 = out_dir / f"{plan.idx:03d}_{plan.shot_id}.mp4"
     if skip_existing and out_mp4.exists() and out_mp4.stat().st_size > 0:
@@ -488,6 +507,7 @@ def render_plan(
         exact_frames=plan.exact_frames,
         aspect_ratio=aspect_ratio,
         focal_anchor=resolved_anchor,
+        supersample=supersample,
     )
     return (
         f"Animated [{plan.idx:03d}] {plan.shot_id} "
@@ -514,6 +534,7 @@ def resolve_batch_aspect_ratio(cli_aspect: Optional[str], data: Any) -> str:
 
 
 def main() -> int:
+    default_workers = min(2, os.cpu_count() or 1)
     parser = argparse.ArgumentParser(
         description=(
             "Animate still keyframes into 9:16 (1080x1920) or 16:9 (1920x1080) MP4 clips "
@@ -553,6 +574,13 @@ def main() -> int:
         help="Target aspect ratio (9:16 or 16:9). Auto-detects from shot_timings.json if omitted, else defaults to 9:16.",
     )
     parser.add_argument("--fps", type=int, default=30, help="Output FPS (default: 30).")
+    parser.add_argument(
+        "--supersample",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="Zoompan canvas multiplier: auto (1 for gentle 16:9 static_drift/slow_dolly_in, 2 for 9:16/shake/whip).",
+    )
     parser.add_argument("--out", help="Output MP4 path (single mode).")
 
     parser.add_argument("--timings", help="Path to shot_timings.json (batch/episode mode).")
@@ -562,7 +590,12 @@ def main() -> int:
     parser.add_argument("--end-idx", type=int, help="1-based inclusive end shot index.")
     parser.add_argument("--shot-ids", help="Comma-separated list of shot_id values to render.")
     parser.add_argument("--act", type=int, help="Render only shots in the given positive act/chapter number.")
-    parser.add_argument("--workers", type=int, default=1, help="ThreadPoolExecutor worker count (default: 1).")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=default_workers,
+        help=f"ThreadPoolExecutor worker count (default: {default_workers}).",
+    )
     parser.add_argument("--skip-existing", action="store_true", help="Skip clips that already exist and are non-empty.")
     parser.add_argument(
         "--skip-omni",
@@ -601,7 +634,7 @@ def main() -> int:
             return 1
 
         aspect_ratio = resolve_batch_aspect_ratio(args.aspect_ratio, data)
-        work_w, work_h, out_w, out_h = resolve_dimensions(aspect_ratio)
+        work_w, work_h, out_w, out_h = resolve_dimensions(aspect_ratio, supersample=args.supersample or 2)
         cli_anchor = resolve_focal_anchor(args.focal_anchor) if args.focal_anchor is not None else None
 
         # Global cumulative frame lock computed across ALL shots first (including omni_video shots)
@@ -655,6 +688,7 @@ def main() -> int:
                     args.skip_existing,
                     aspect_ratio=aspect_ratio,
                     focal_anchor_override=cli_anchor,
+                    supersample=args.supersample,
                 )
                 print(msg)
         else:
@@ -672,6 +706,7 @@ def main() -> int:
                         args.skip_existing,
                         aspect_ratio,
                         cli_anchor,
+                        args.supersample,
                     ): plan
                     for plan in selected
                 }
@@ -708,6 +743,7 @@ def main() -> int:
             fade_out=args.fade_out_last,
             aspect_ratio=aspect_ratio,
             focal_anchor=resolved_anchor,
+            supersample=args.supersample,
         )
         print(
             f"Animated {args.image} ({frames}f / {args.duration:.2f}s, {aspect_ratio}, "
