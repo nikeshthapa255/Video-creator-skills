@@ -1,9 +1,9 @@
 {
   "name": "trip-cinema-studio",
   "displayName": "Trip Cinema Studio",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "repository": "https://github.com/nikeshthapa255/Video-creator-skills",
-  "description": "Turn raw trip photos and 80%-video 4K clips into a styled 16:9 (or 9:16 teaser) cinematic travel film (-14 LUFS, 48 kHz, no voiceover) with 7 declarative Style Packs, 3 focused sub-skills, Phase 1B deep discovery and 6-lens motif scouting, 5 borderless dynamic collages, a 6-persona pre-render plan review board, and 4-persona post-render multimodal QA.",
+  "description": "Turn raw trip photos and 80%-video 4K clips into a styled 16:9 (or 9:16 teaser) cinematic travel film (-14 LUFS, 48 kHz, no voiceover) with 7 declarative Style Packs, 4 focused sub-skills (including librosa music structure, bridge, and loop intelligence), Phase 1B deep discovery and 6-lens motif scouting, 5 borderless dynamic collages, a 6-persona pre-render plan review board, and 4-persona post-render multimodal QA.",
   "suggestedPrompts": [
     "Turn my trip photos and video clips in ./my-trip into a styled 16:9 cinematic travel film using the v0.3.0 deep discovery, pre-render plan board, and 4-gate workflow",
     "Ingest my 80%-video trip folder with Dual-POV clustering, signboard OCR, and the 6-lens Motif Scout swarm before Gate 1",
