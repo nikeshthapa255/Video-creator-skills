@@ -3,15 +3,18 @@
 from an approved hero keyframe (or left/right split pair) with zero AI text-warp risk.
 
 Hardened features:
-  - Cross-platform bold font resolution (fc-match + Linux/macOS paths + Pillow fallback).
-  - Fast O(H) 1px vertical gradient strip scrim resize (no pixel loops).
+  - Cross-platform bold font resolution (Windows + fc-match + Linux/macOS paths + Pillow fallback).
+  - Fast O(H) 1px vertical gradient strip scrim resize (no pixel loops), or --no-scrim for pre-lit plates.
+  - Automated sRGB relative luminance audit (measure_mean_luma) with --min-luma 0.35 / --max-luma 0.75
+    and optional --strict-luma failure gate.
+  - Supports 0-word visual curiosity thumbnails (--headline "" default).
   - Automatic < 2 MB file size cap (--max-mb 1.95 default) via adaptive PNG quantization
     or downscale/JPEG fallback so YouTube never rejects oversized uploads.
   - Safe-zone clamping: 9:16 top headline starts at/below y=308 (clearing top 15% 288px
     chrome) and lower text clears bottom 35% UI; 16:9 lower text stays left/above the
     bottom-right YouTube duration badge zone.
   - Optional --right-image split-canvas mode with soft center blend.
-  - Optional --mobile-preview 160px-wide legibility check PNG.
+  - Optional --mobile-preview 160px-wide legibility check PNG with --preview-bg {none,dark,light,both}.
 
 Usage:
     python3 make_thumbnail.py \\
@@ -28,6 +31,7 @@ from __future__ import annotations
 import argparse
 import io
 import shutil
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +40,12 @@ from typing import List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 FONT_CANDIDATES = [
+    # Windows
+    "C:/Windows/Fonts/segoeuib.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+    "C:/Windows/Fonts/impact.ttf",
+    "C:/Windows/Fonts/calibrib.ttf",
+    "C:/Windows/Fonts/ariblk.ttf",
     # Linux
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
@@ -70,7 +80,7 @@ def _can_load_truetype(path: str) -> bool:
 
 
 def find_bold_font(preferred: str = "") -> Optional[str]:
-    """Locate a bold TrueType/OpenType font across Linux and macOS, or return None for Pillow fallback."""
+    """Locate a bold TrueType/OpenType font across Windows, Linux, and macOS, or return None."""
     if preferred and _can_load_truetype(preferred):
         return preferred
 
@@ -306,22 +316,75 @@ def save_under_size_cap(rgb: Image.Image, out_path: Path, max_mb: float = 1.95) 
     return len(data), "jpeg-q92-fallback"
 
 
+def measure_mean_luma(img: Image.Image) -> Tuple[float, float]:
+    """Compute (mean_luma, median_luma) in [0.0, 1.0] using Rec.709 sRGB coefficients."""
+    rgb = img.convert("RGB")
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.asarray(rgb, dtype=np.float32) / 255.0
+        luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+        return float(np.mean(luma)), float(np.median(luma))
+    except ImportError:
+        pixels = list(rgb.getdata())
+        if not pixels:
+            return 0.0, 0.0
+        lumas = [(0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0 for r, g, b in pixels]
+        return sum(lumas) / len(lumas), float(statistics.median(lumas))
+
+
+def _render_mobile_preview(
+    mobile_img: Image.Image,
+    preview_bg: str,
+) -> Image.Image:
+    """Render 160px tile either raw ('none') or framed on YouTube Dark/Light canvases with duration pill."""
+    if preview_bg == "none":
+        return mobile_img
+
+    tw, th = mobile_img.size
+    tile = mobile_img.convert("RGBA")
+    # Simulate YouTube bottom-right duration pill at 160px mobile scale
+    pill_draw = ImageDraw.Draw(tile)
+    pw, ph = 30, 12
+    px0, py0 = max(2, tw - pw - 4), max(2, th - ph - 4)
+    pill_draw.rectangle((px0, py0, px0 + pw, py0 + ph), fill=(15, 15, 15, 220))
+    pill_draw.text((px0 + 4, py0 + 1), "3:05", fill=(255, 255, 255, 245))
+
+    pad = 16
+    themes = [("dark", (15, 15, 15))] if preview_bg == "dark" else (
+        [("light", (255, 255, 255))] if preview_bg == "light" else [("dark", (15, 15, 15)), ("light", (255, 255, 255))]
+    )
+    panel_w = tw + pad * 2
+    panel_h = th + pad * 2
+    sheet = Image.new("RGB", (panel_w * len(themes), panel_h), (15, 15, 15))
+    for idx, (_, bg_col) in enumerate(themes):
+        panel = Image.new("RGB", (panel_w, panel_h), bg_col)
+        panel.paste(tile.convert("RGB"), (pad, pad))
+        sheet.paste(panel, (idx * panel_w, 0))
+    return sheet
+
+
 def build_thumbnail(
     image_path: str,
     out_path: str,
-    headline: str,
+    headline: str = "",
     accent: str = "",
     aspect: str = "9:16",
     accent_color: str = "#FFE600",
     position: str = "top",
     right_image_path: str = "",
     mobile_preview_path: str = "",
+    preview_bg: str = "none",
+    no_scrim: bool = False,
+    min_luma: float = 0.35,
+    max_luma: float = 0.75,
+    strict_luma: bool = False,
     max_mb: float = 1.95,
     font_override: str = "",
 ) -> dict:
     target_w, target_h = (1080, 1920) if aspect == "9:16" else (1920, 1080)
     canvas = build_base_canvas(image_path, target_w, target_h, right_image_path=right_image_path)
-    rgba = add_scrim(canvas, position, aspect=aspect)
+    rgba = canvas.convert("RGBA") if no_scrim else add_scrim(canvas, position, aspect=aspect)
 
     font_path = find_bold_font(font_override)
     probe_draw = ImageDraw.Draw(rgba)
@@ -337,10 +400,12 @@ def build_thumbnail(
         max_text_w = x_region[1] - x_region[0]
 
     raw_lines: List[Tuple[str, str, int]] = []
-    if headline.strip():
-        raw_lines.append((headline.strip().upper(), "#FFFFFF", 118 if aspect == "9:16" else 134))
-    if accent.strip():
-        raw_lines.append((accent.strip().upper(), accent_color, 134 if aspect == "9:16" else 150))
+    headline_clean = (headline or "").strip()
+    accent_clean = (accent or "").strip()
+    if headline_clean:
+        raw_lines.append((headline_clean.upper(), "#FFFFFF", 118 if aspect == "9:16" else 134))
+    if accent_clean:
+        raw_lines.append((accent_clean.upper(), accent_color, 134 if aspect == "9:16" else 150))
 
     measured = []
     for txt, col, ideal_sz in raw_lines:
@@ -375,6 +440,7 @@ def build_thumbnail(
         y_cursor += th + line_spacing
 
     final_rgb = rgba.convert("RGB")
+    mean_luma, median_luma = measure_mean_luma(final_rgb)
     out = Path(out_path)
     byte_size, method = save_under_size_cap(final_rgb, out, max_mb=max_mb)
 
@@ -383,22 +449,37 @@ def build_thumbnail(
         m_w = 160
         m_h = max(1, int(round(m_w * target_h / target_w)))
         mobile_img = final_rgb.resize((m_w, m_h), Image.Resampling.LANCZOS)
+        preview_out = _render_mobile_preview(mobile_img, preview_bg)
         m_path = Path(mobile_preview_path)
         m_path.parent.mkdir(parents=True, exist_ok=True)
-        mobile_img.save(m_path, format="PNG", optimize=True)
+        preview_out.save(m_path, format="PNG", optimize=True)
         mobile_out_str = str(m_path)
 
     size_kb = byte_size / 1024.0
     split_note = f", split={Path(right_image_path).name}" if right_image_path else ""
-    mob_note = f", mobile_preview={mobile_out_str}" if mobile_out_str else ""
+    mob_note = f", mobile_preview={mobile_out_str} ({preview_bg})" if mobile_out_str else ""
+    scrim_note = ", no_scrim" if no_scrim else ""
     print(
         f"Saved thumbnail {out} ({target_w}x{target_h}, {size_kb:.1f} KB [{method}], "
-        f"lines={[m[0] for m in measured]}, boxes={drawn_boxes}{split_note}{mob_note})"
+        f"mean_luma={mean_luma * 100:.1f}%, median_luma={median_luma * 100:.1f}%, "
+        f"lines={[m[0] for m in measured]}, boxes={drawn_boxes}{scrim_note}{split_note}{mob_note})"
     )
+
+    if mean_luma < min_luma or mean_luma > max_luma:
+        msg = (
+            f"[LUMA_WARN] {out}: mean_luma={mean_luma * 100:.1f}% "
+            f"outside target [{min_luma * 100:.1f}%, {max_luma * 100:.1f}%]"
+        )
+        print(msg, file=sys.stderr)
+        if strict_luma:
+            raise ValueError(msg)
+
     return {
         "out_path": str(out),
         "size_bytes": byte_size,
         "method": method,
+        "mean_luma": mean_luma,
+        "median_luma": median_luma,
         "boxes": drawn_boxes,
         "mobile_preview_path": mobile_out_str,
     }
@@ -410,13 +491,23 @@ def main() -> int:
     )
     p.add_argument("--image", required=True, help="Primary (or left-half) source keyframe image.")
     p.add_argument("--right-image", default="", help="Optional right-half image for split-canvas thumbnails.")
-    p.add_argument("--headline", required=True, help="Primary top headline text (2-4 punchy words).")
+    p.add_argument("--headline", default="", help="Primary top headline text (0-4 words; empty for 0-word visual curiosity).")
     p.add_argument("--accent", default="", help="Optional second-line accent text.")
     p.add_argument("--out", required=True, help="Output thumbnail path (e.g., thumbnail.png).")
     p.add_argument("--aspect", choices=["9:16", "16:9"], default="9:16", help="Canvas aspect ratio (default: 9:16).")
     p.add_argument("--accent-color", default="#FFE600", help="Hex fill color for accent line (default: #FFE600).")
     p.add_argument("--position", choices=["top", "lower"], default="top", help="Text safe-zone placement (default: top).")
     p.add_argument("--mobile-preview", default="", help="Optional path to save a 160px-wide mobile legibility preview PNG.")
+    p.add_argument(
+        "--preview-bg",
+        choices=["none", "dark", "light", "both"],
+        default="none",
+        help="Background theme(s) for --mobile-preview (default: none for raw 160px tile).",
+    )
+    p.add_argument("--no-scrim", action="store_true", help="Skip default dark gradient scrim on pre-lit frames.")
+    p.add_argument("--min-luma", type=float, default=0.35, help="Minimum target mean sRGB luminance [0..1] (default: 0.35).")
+    p.add_argument("--max-luma", type=float, default=0.75, help="Maximum target mean sRGB luminance [0..1] (default: 0.75).")
+    p.add_argument("--strict-luma", action="store_true", help="Exit with code 1 if mean_luma falls outside [--min-luma, --max-luma].")
     p.add_argument("--max-mb", type=float, default=1.95, help="Max output file size in MB (default: 1.95, under YouTube 2 MB cap).")
     p.add_argument("--font", default="", help="Optional path to a bold TrueType/OpenType font file.")
     args = p.parse_args()
@@ -432,6 +523,11 @@ def main() -> int:
             position=args.position,
             right_image_path=args.right_image,
             mobile_preview_path=args.mobile_preview,
+            preview_bg=args.preview_bg,
+            no_scrim=args.no_scrim,
+            min_luma=args.min_luma,
+            max_luma=args.max_luma,
+            strict_luma=args.strict_luma,
             max_mb=args.max_mb,
             font_override=args.font,
         )

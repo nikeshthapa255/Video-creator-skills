@@ -1,4 +1,4 @@
-# Long-form animated video production guide (v4.2)
+# Long-form animated video production guide (v4.3)
 
 Use this guide when scaling the pipeline from 30-55s Shorts to **3-15+ minute multi-act animated episodes** (45-180+ shots). Every workflow below builds on real multi-minute episode production (including 5-minute, 5-act, 92-shot serialized dramas at `-14.0 LUFS` with `<= 1` frame drift and horizontal 16:9 news explainers) and covers both vertical micro-dramas (`9:16`) and horizontal YouTube episodes (`16:9`).
 
@@ -103,6 +103,7 @@ When building HTML/SVG studio rigs or programmatic charts (`render_mode: "html_p
 - **Cache on `sample_idx` before HTML construction:** Compute the frame cache key from `sample_idx` (quantized mouth/blink/pose state) before rendering templates so repeated holds reuse cached frame bytes immediately.
 - **Persistent DOM fast path + MJPEG pipe:** Expose a persistent `window.setFrame(t)` update hook so Chromium mutates SVG attributes in-place instead of reloading the page on every frame, and pipe `JPEG q=92` (`-f image2pipe -vcodec mjpeg`) straight into FFmpeg stamped with `bt709` color tags and `time_base=1/15360`.
 - **Cap worker concurrency:** Limit parallel Chromium/Playwright workers to `min(2, os.cpu_count() or 1)` so 2-vCPU containers never thrash memory or CPU context switches.
+- **Windows/Linux portability:** See `references/stick_style_production_guide.md` for UTF-8 `read_text`/`write_text`, `sync_playwright()`, `as_uri()`, and Python-side `cwd` `ass=captions.ass` burn rules on Windows 11.
 
 ## 6. Act-aware BGM, spotted silence, calibrated SFX, and ambience
 
@@ -114,7 +115,7 @@ When building HTML/SVG studio rigs or programmatic charts (`render_mode: "html_p
      --timings <project_dir>/audio/shot_timings.json \
      --out <project_dir>/audio/bgm.wav
    ```
-   `retrieve_music.py` also auto-scans `/home/antigravity/shorts/shared/music/` before fetching externally. Use `--mood palace_drama` for historical court dramas, `epic_story` for documentaries and thrillers, or `dramatic_news` / `tech_pulse` for `16:9` news commentary. Speech-pocket EQ runs once inside `assemble_short.sh` so there is zero double-carving.
+   `retrieve_music.py` also auto-scans `$SHARED_DIR/music/` before fetching externally. Use `--mood palace_drama` for historical court dramas, `epic_story` for documentaries and thrillers, or `dramatic_news` / `tech_pulse` for `16:9` news commentary. Speech-pocket EQ runs once inside `assemble_short.sh` so there is zero double-carving.
 2. **Calibrated SFX, tactile cues, and automatic room-tone ambience (`sfx_engine.py`):** Renders 26 RMS-calibrated cues (including 6 soft `-17` to `-19 dBFS` Tech/UI cues: `ui_tick`, `ui_click`, `data_chime`, `sub_whoosh`, `alert_ping`, `soft_thud`) plus optional secondary `tactile_sfx` (`tactile_offset_sec`, `tactile_gain_db`) with 3-variant caching and per-shot `sfx_pan` (`0.0..1.0`). When `--ambience` is omitted, `sfx_engine.py` automatically reads `ambience_bed` (`palace_courtyard`, `throne_hall`, `newsroom_air`, `hearth_embers`, or `none`) forwarded into `shot_timings.json`:
    ```sh
    python3 scripts/sfx_engine.py \

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Deterministic pre-render audit linter for shot plans, HTML overlays, and bounding boxes.
 
-Checks 6 deterministic quality & hygiene rules before rendering:
+Checks 7 deterministic quality & hygiene rules before rendering:
   1. [HEX_LEAK] / [DOM_HEX_LEAK]: raw #RRGGBB CSS hex strings in plan display/visual fields
      (visual_prompt, spatial_layout, chart_spec, on_screen_text, chapter_ribbon) or HTML text nodes.
   2. [ASCII_ARROW] / [DOM_ASCII_ARROW]: literal '->' (excluding HTML comments '-->') in display/visual
-     strings or HTML text nodes.
+     strings or HTML text nodes (use natural phrasing or Unicode '→' in rendered math/code cards).
   3. [ACT_LABEL] / [DOM_ACT_LABEL]: banned '\\bACT\\s*[1-5]\\b' in visual strings or HTML text nodes.
   4. [MONOLOGUE_OVER_15S]: consecutive same-speaker streak > 15.0s in dual-host 16:9 plans
      (approximates duration by expanding multi-digit numbers ~2.2x when duration_sec is absent).
   5. [SUB_STACK]: tactile_sfx == 'sub_impact' paired with sfx_type in ('sub_whoosh', 'soft_thud')
      within 0.30s.
   6. [SAFEZONE_9x16] and [CAPTION_BAND_COLLISION] when --bbox-json is provided.
+  7. [TTS_ABBREV_RISK]: unmapped lowercase ambiguous abbreviations (reps, fig/figs, approx, gov, dept)
+     in dialogue_or_vo without a tts_text override or tts_pronunciations mapping (shared via tts_and_captions_v2.py).
 
 Examples:
   python3 pre_audit_lint.py --plan shot_plan.json
@@ -28,6 +30,12 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from tts_and_captions_v2 import check_tts_abbrev_risks  # noqa: E402
 
 HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
 ASCII_ARROW_RE = re.compile(r"(?<!-)--?>|(?<!-)->")
@@ -167,7 +175,7 @@ def lint_plan_and_html(
     html_dir: Optional[Path] = None,
     bbox_json: Optional[Path] = None,
 ) -> List[str]:
-    """Run all 6 deterministic pre-render audit checks and return human-readable findings."""
+    """Run all 7 deterministic pre-render audit checks and return human-readable findings."""
     findings: List[str] = []
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     shots = plan.get("shots", []) or []
@@ -308,12 +316,18 @@ def lint_plan_and_html(
                     f"[CAPTION_BAND_COLLISION] {loc} ({label}): box y=[{top:.1f}, {bottom:.1f}] intrudes into caption band y=[1320, 1515]"
                 )
 
+    # Check 7: [TTS_ABBREV_RISK] shared helper from tts_and_captions_v2.py
+    for iss in check_tts_abbrev_risks(plan):
+        findings.append(
+            f"[{iss['code']}] {iss['shot_id']}: '{iss['match']}' -> '{iss['suggestion']}' ({iss['reason']})"
+        )
+
     return findings
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run deterministic v4.2 pre-render audit checks on shot_plan.json, HTML overlays, and bounding boxes."
+        description="Run deterministic v4.3 pre-render audit checks on shot_plan.json, HTML overlays, and bounding boxes."
     )
     parser.add_argument("plan_pos", nargs="?", default=None, help="Path to shot_plan.json (positional alternative to --plan).")
     parser.add_argument("--plan", default=None, help="Path to shot_plan.json.")

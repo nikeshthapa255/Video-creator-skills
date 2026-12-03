@@ -15,7 +15,7 @@ description: >-
   TikToks, serialized vertical micro-dramas, or long-form YouTube episodes.
 ---
 
-# Viral animated Shorts and long-form video pipeline (v4.2)
+# Viral animated Shorts and long-form video pipeline (v4.3)
 
 Produce upload-ready animated videos (2D stickman-in-3D or stylized 3D) in two video formats and three production modes:
 
@@ -32,6 +32,9 @@ Read only the reference files needed for your current stage or format so you kee
 | Draft Stage 1 script, dialogue, or YouTube metadata | `references/spoken_english_guide.md`, `../clear-natural-english/SKILL.md`, `references/shot_plan_schema.json` | Spoken English rules, display-vs-TTS separation, complete schema fields |
 | Produce `video_format: "long_form"` (`9:16` drama or `16:9` commentary) | `references/long_form_guide.md` | Multi-act casting, **16:9 Commentary Playbook**, `scripts/pre_audit_lint.py` (Stage 1.5 deterministic pre-audit check), HTML/Playwright deterministic rig guidance, `episode_context.md` |
 | Generate Stage 2/3 sheets, location plates, or keyframes | `references/sheet_prompt_templates.md` | 3-panel templates (1A to 1E, 2), cast isolation, **Text-Magnet Prop Substitution Table** |
+| Design `2d_stickman_in_3d` / `html_playwright` host rigs, 3D worlds, or `2.4x` receipts | `references/stick_style_production_guide.md` | Deterministic `uid`s, `NO_HELD_PROPS_CONFIRMED`, `suit_mode`, 6-band FFT, Windows/Linux Playwright piping |
+| Plan story mix, cold opens, studio IRE contrast, or 3-Short funnels | `references/color_science_and_youtube_algo.md` | `18%-35%` IRE palettes, WCAG rig math, `0:00-0:13` irony open, 4-pillar mix, 2-Wave Council |
+| Build or audit high-CTR A/B/C YouTube thumbnails (Stage 6) | `references/thumbnail_engineering_mrbeast.md` | Rule of 3, closed-mouth Watch-Time meta, `0.35 <= mean_luma <= 0.75`, `160x90px` Dark/Light audit |
 | Run Stage 4/6 QA or retry a failed shot | `references/qa_rubric.md`, `references/failure_fix_playbook.md` | Pass gates, deterministic pre-audit and QA failure codes (`SFX_TONE_MISMATCH`, `PACING_SLUGGISH`, `PAUSE_SHARE_HIGH`) |
 | Run multi-video batches, recurring series, Drive delivery, or logs | `references/batch_and_delivery.md` | Coordinator/flash hierarchy, quota wave cap, `<slug>/` Drive rules, 4D dedup, 24-column log |
 
@@ -76,7 +79,7 @@ python3 scripts/research_characters.py \
 ### Stage 1: Write the script, build the shot plan, and pass preflight lint
 
 1. **Short-Form:** Draft 95-115 words (34-42s) across 10-14 rapid shots (`<= 3.5s` avg) with a visual gag or tonal shift every 2-3 shots, a cold hook at `0:00`, and a natural `loop_bridge`.
-   - **Long-Form:** Author modular Acts (`acts/act_01.json`..`act_0N.json`), merge with 3-digit shot IDs (`shot_001`..`shot_NNN`), set `ending_style: "cliffhanger"` or `"outro"`, and omit `loop_bridge`. For `16:9` commentary, follow the **16:9 Commentary Playbook** in `references/long_form_guide.md` (`140-170 WPM`, `+11%..+14%` TTS rate, flagged `<130` `PACING_SLUGGISH` or `>175` / `>+15%` `PACING_FIREHOSE`, Anchor vs. Skeptical Analyst dynamic, 3-tier visual hierarchy, and the **Stage 1.5 Pre-Render LGTM Gate** before spending image quota).
+   - **Long-Form:** Author modular Acts (`acts/act_01.json`..`act_0N.json`), merge with 3-digit shot IDs (`shot_001`..`shot_NNN`), set `ending_style: "cliffhanger"` or `"outro"`, and omit `loop_bridge`. For `16:9` commentary, follow the **16:9 Commentary Playbook** in `references/long_form_guide.md` (`140-170 WPM`, `+11%..+14%` TTS rate, flagged `<130` `PACING_SLUGGISH` or `>175` / `>+15%` `PACING_FIREHOSE`, Anchor vs. Skeptical Analyst dynamic, 3-tier visual hierarchy, and the **Stage 1.5 Pre-Render LGTM Gate** before spending image quota) plus `references/color_science_and_youtube_algo.md` (`0:00-0:13` irony-first cold opens, 4-pillar story mix, and `18%-35%` IRE palettes).
 2. Compile `<project_dir>/shot_plan.json` matching `references/shot_plan_schema.json`:
    - Keep `dialogue_or_vo` in clean display English (`AWS`, `NPCs`, `1080p`, `911`, `$75,000`, `Pei Xuan`); put phonetic overrides in top-level `tts_pronunciations` (plural acronyms like `NPCs` auto-match from `NPC`) or per-shot `tts_text`. Never leak spaced phonetics (`N P C`) into display text.
    - Lock one verbatim `style_bible` ending with `"unadorned facades, plain empty surfaces, zero letters, zero digits, zero signage"`. Never write `"blank signs"` (`LITERAL_BLANK_SIGN`), and swap text-magnet props using `references/sheet_prompt_templates.md`.
@@ -105,7 +108,7 @@ python3 scripts/research_characters.py \
      --out-dir <project_dir>/audio --trim-silence \
      --gap 0.08 --concurrency 4 --max-retries 4 --export-srt
    ```
-3. Generate SFX (auto-reads `ambience_bed` from `shot_timings.json` when `--ambience` is omitted) and BGM stems (`retrieve_music.py` auto-scans `/home/antigravity/shorts/shared/music/`; `make_bgm.py` supports `--bpm` [with `epic_story` defaulting to `106 BPM`] and `--chapters-moods` for `0.8s qsin` crossfades and linear `-22 LUFS` per-slice normalization):
+3. Generate SFX (auto-reads `ambience_bed` from `shot_timings.json` when `--ambience` is omitted) and BGM stems (`retrieve_music.py` auto-scans `$SHARED_DIR/music/`; `make_bgm.py` supports `--bpm` [with `epic_story` defaulting to `106 BPM`] and `--chapters-moods` for `0.8s qsin` crossfades and linear `-22 LUFS` per-slice normalization):
    ```sh
    python3 scripts/sfx_engine.py \
      --timings <project_dir>/audio/shot_timings.json \
@@ -123,6 +126,7 @@ python3 scripts/research_characters.py \
 ### Stage 3: Generate visuals and animate frame-locked clips
 
 - Attach only the locked 3-panel sheet(s) (or active `state_sheets` variant) plus optional location plate in natural language order (never `<IMAGE_REF_N>`), append verbatim `style_bible`, and enforce cast-isolation clauses from `references/sheet_prompt_templates.md`.
+- **Stick-style / `html_playwright` builds:** Follow `references/stick_style_production_guide.md` for deterministic `uid`s, `NO_HELD_PROPS_CONFIRMED`, unblurred `18%-35%` IRE 3D worlds, 6-band FFT equalizers, `2.4x` receipt spotlights, and Windows/Linux Playwright piping.
 - **Short-Form replay loop:** Attach both the character sheet and `scenes/shot_01.png` on the final shot (`dual_anchor_loop: true`). **Long-Form:** Set `dual_anchor_loop: false` and end on a cliffhanger or outro/End-Screen slate.
 - **Mode A (`omni_video`):** Render `360p` drafts with `gemini-api video -m gemini-omni-1.2-flash`. In `hybrid` mode, strip audio (`-an`), trim to exact `shot_timings.json` duration, and save as `clips/<idx:03d>_<shot_id>.mp4`.
 - **Mode B (`keyframe_motion`):** Generate keyframes (`scenes/shot_001.png`..`shot_NNN.png`), inspect with `read_file`, then animate to exact spoken duration (`animate_shot_v2.py` uses a zero-zoompan `tpad` fast path on `static_hold`, auto-selects `1x` `veryfast` supersampling on gentle `16:9` moves [`--supersample 1|2`], stamps `bt709` + `1/15360` timescale, and caps `--workers` to `min(2, nproc)` by default; presets: `whip_zoom`, `bounce_pop`, `shake_zoom`, `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static_drift`, `static_hold`, `slow_dolly_in`, `tilt_up`, `tilt_down`):
@@ -167,7 +171,7 @@ Audit sampled frames (or Mode B keyframes before animating) alongside Stage 0 po
 3. **Final watch-through with audio (mandatory):**
    - **Shorts (`< 90s` and `< 80 MB`):** Open `final_short.mp4` directly with `view_file` or `read_file`.
    - **Long-Form (`> 90s` or `> 80 MB`):** Slice into 60-second chunks (`bash scripts/split_qa_segments.sh <project_dir>/final_episode.mp4 <project_dir>/qa_segments --timings <project_dir>/audio/shot_timings.json`) and watch every `qa_min*.mp4` chunk with audio.
-4. **Thumbnail and metadata packaging:** Lint `packaging.md` (`python3 scripts/tts_and_captions_v2.py --lint-metadata <project_dir>/packaging.md --strict-slop`) and render a `< 2 MB` safe-zone thumbnail (supports `--right-image` split canvas and `--mobile-preview` 160px legibility check):
+4. **Thumbnail and metadata packaging:** Lint `packaging.md` (`python3 scripts/tts_and_captions_v2.py --lint-metadata <project_dir>/packaging.md --strict-slop`) and follow `references/thumbnail_engineering_mrbeast.md` (Rule of 3, closed-mouth Watch-Time meta, `0.35 <= mean_luma <= 0.75`, zero title-word duplication, `--preview-bg both` `160x90px` audit, and optional 3-Short Related-Video funnel) with `make_thumbnail.py` (supports `--headline ""` 0-word, `--no-scrim`, `--strict-luma`, `--right-image`):
    ```sh
    python3 scripts/make_thumbnail.py \
      --image <project_dir>/scenes/shot_01.png \

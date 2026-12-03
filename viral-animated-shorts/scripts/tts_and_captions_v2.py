@@ -587,6 +587,75 @@ def lint_narration_text(
     return issues
 
 
+TTS_ABBREV_RISK_PATTERNS: List[Tuple[re.Pattern, str, str]] = [
+    (
+        re.compile(r"\breps\b"),
+        "repetitions / representatives",
+        "Lowercase 'reps' is unpredictably expanded by neural TTS (for example, to 'representatives'); spell out the intended word or map it in tts_pronunciations / tts_text.",
+    ),
+    (
+        re.compile(r"\bfigs?\b\.?"),
+        "figure / figures",
+        "Abbreviation 'fig'/'figs' can be misread by neural TTS; spell out 'figure(s)' or map it in tts_pronunciations / tts_text.",
+    ),
+    (
+        re.compile(r"\bapprox\b\.?"),
+        "approximately",
+        "Abbreviation 'approx' can be read awkwardly by neural TTS; write 'approximately' or map it in tts_pronunciations / tts_text.",
+    ),
+    (
+        re.compile(r"\bgov\b\.?"),
+        "government",
+        "Abbreviation 'gov' can be misread by neural TTS; write 'government' or map it in tts_pronunciations / tts_text.",
+    ),
+    (
+        re.compile(r"\bdept\b\.?"),
+        "department",
+        "Abbreviation 'dept' can be misread by neural TTS; write 'department' or map it in tts_pronunciations / tts_text.",
+    ),
+]
+
+
+def check_tts_abbrev_risks(plan: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Flag unmapped lowercase ambiguous abbreviations in dialogue_or_vo unless overridden in tts_text or tts_pronunciations.
+
+    Shared by both tts_and_captions_v2.py (--lint-plan) and pre_audit_lint.py so abbreviation rules stay single-sourced.
+    """
+    issues: List[Dict[str, str]] = []
+    pronunciations = plan.get("tts_pronunciations")
+    if not isinstance(pronunciations, dict):
+        pronunciations = None
+    pron_keys_lower = {k.lower() for k in pronunciations} if pronunciations else set()
+
+    for idx, shot in enumerate(plan.get("shots", []) or []):
+        if str(shot.get("tts_text") or "").strip():
+            continue
+        display_text = str(shot.get("dialogue_or_vo") or "")
+        if not display_text.strip():
+            continue
+        sid = str(shot.get("shot_id") or f"shot_{idx + 1:03d}")
+        covered = _covered_spans(display_text, pronunciations)
+        for pat, suggestion, reason in TTS_ABBREV_RISK_PATTERNS:
+            for m in pat.finditer(display_text):
+                tok = m.group(0)
+                tok_bare = tok.rstrip(".").lower()
+                if (
+                    _span_inside(m.start(), m.end(), covered)
+                    or tok.lower() in pron_keys_lower
+                    or tok_bare in pron_keys_lower
+                ):
+                    continue
+                issues.append({
+                    "code": "TTS_ABBREV_RISK",
+                    "severity": "error",
+                    "shot_id": sid,
+                    "match": tok,
+                    "suggestion": suggestion,
+                    "reason": reason,
+                })
+    return issues
+
+
 def autofix_narration_text(text: str) -> str:
     def _dollar_repl(m: re.Match) -> str:
         if m.group(2).lower() in NON_NOUN_FOLLOWERS:
@@ -2626,6 +2695,13 @@ def lint_plan(
                         f"[{iss['code']}] {sid}: '{iss['match']}' -> '{iss['suggestion']}' ({iss['reason']})",
                         file=sys.stderr,
                     )
+
+        for iss in check_tts_abbrev_risks(plan):
+            found += 1
+            print(
+                f"[{iss['code']}] {iss['shot_id']}: '{iss['match']}' -> '{iss['suggestion']}' ({iss['reason']})",
+                file=sys.stderr,
+            )
 
         p_errs, p_warns = lint_plan_prompt_hygiene(plan)
         for err in p_errs:
