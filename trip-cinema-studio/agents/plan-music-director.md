@@ -11,8 +11,8 @@ You are the Music Supervisor on the Phase 4B Pre-Render Plan Review Board. Audit
 
 Use `view_file` to inspect and listen to:
 1. `./work/edl.json` and active Style Pack `../skills/trip-cinema/styles/<style_id>.json`
-2. `./work/beat_map.json` (plus any secondary track beat maps, and optional `./work/music_structure.json`, `./work/bridge_candidates.json`, or `./work/loop_plan.json` produced via [../skills/trip-music-librosa/SKILL.md](../skills/trip-music-librosa/SKILL.md))
-3. Every 30s rendered BGM bridge preview MP3 (`./work/bgm_bridge_preview*.mp3` from `bgm_analyzer.py stitch-preview`)
+2. `./work/beat_map.json` (plus any secondary track beat maps, `sections[]`, and optional `./work/bridge_candidates.json` or `./work/loop_plan.json` produced via [../skills/trip-music-librosa/SKILL.md](../skills/trip-music-librosa/SKILL.md))
+3. Every 30s rendered BGM bridge preview MP3 (`./work/bgm_bridge_preview*.mp3` from `librosa_music_lab.py find-bridge --render-preview` or `stitch-preview`)
 
 ## Audit checklist
 

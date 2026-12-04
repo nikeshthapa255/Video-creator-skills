@@ -1,11 +1,11 @@
 ---
 name: trip-modern-craft
-description: Apply Trip Cinema Studio v0.3.0 modern editorial craft during Gate 2/2B, Gate 3, and Phase 4A, including 5 borderless living-bokeh dynamic collages, prestige graphic cards, 6 controlled-exposure color grades, Camelot harmonic BGM bridges, sfx_policy restraint, and fast 2-vCPU render caching.
+description: Apply Trip Cinema Studio modern visual and editorial craft during Gate 2/2B and Phase 4A, including 5 borderless living-bokeh dynamic collages, prestige graphic cards, 6 controlled-exposure color grades, sfx_policy restraint, and fast 2-vCPU render caching.
 ---
 
-# Trip modern craft (Gate 2B, Gate 3, and Phase 4A)
+# Trip modern craft (Gate 2B and Phase 4A)
 
-Read this sub-skill when selecting color looks at Gate 2B, stitching multi-track BGM at Gate 3, or authoring modern borderless collages and prestige graphic cards in `./work/edl.json` during Phase 4A.
+Read this sub-skill when selecting color looks at Gate 2B or authoring modern borderless collages, prestige graphic cards, and `sfx_policy` rules in `./work/edl.json` during Phase 4A. For Gate 3 music analysis, Camelot bridges, and loops, use [../trip-music-librosa/SKILL.md](../trip-music-librosa/SKILL.md).
 
 ## Five borderless dynamic collage templates (`dynamic_collages.py`)
 
@@ -67,20 +67,11 @@ python3 ../trip-cinema/scripts/generate_look_previews.py \
 
 Available grades: `kodak_2383_free_solo`, `14_peaks_alpine_cinema`, `himalayan_emerald_gold`, `fuji_eterna_mist`, `natgeo_vivid_true`, and `nordic_slate_prestige`. Each test card logs FFmpeg `signalstats` (`YAVG`, `YMIN`, `YMAX`, `SATAVG`) targeting `YMIN < 30` and `YMAX <= 235` so shadows stay grounded and skies do not clip.
 
-## Camelot harmonic BGM bridges and `sfx_policy`
+## `sfx_policy` restraint and music handoff
 
-1. Run `scripts/bgm_analyzer.py analyze` on each candidate track to read `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, and `instrumental_windows`.
-2. When stitching two tracks across chapters, pair only tracks whose `camelot_code` appears in the other track's `compatible_camelot_codes` (same code, +/-1 step, or relative major/minor). Place `sonic_postcard` dialogue inside `instrumental_windows` so vocals never fight speech.
-3. Render a 30s 48 kHz bridge audition and listen via `view_file` at Gate 3 and Phase 4B:
-   ```bash
-   python3 ../trip-cinema/scripts/bgm_analyzer.py stitch-preview \
-     --track-a <track_a> --track-b <track_b> \
-     --cut-a <sec> --start-b <sec> \
-     --out ./work/bgm_bridge_preview.mp3
-   ```
-4. Enforce `audio.sfx_policy` from `styles/<style_id>.json`:
-   - `"minimal_prestige"` (`cinema_doc`, `editorial_bento`, `super8_nostalgia`): blocks whoosh, shutter, riser, and sub-drop slideshow SFX while allowing opening ident stings.
-   - `"accented_opt_in"` (`analog_scrapbook`, `wes_postcard`, `kinetic_montage`, `sitcom_cast`): allows opted-in SFX cues synced to cuts.
+For Gate 3 BGM analysis (`beat_map.json`), Camelot harmonic matching, vocal-free `instrumental_windows`, and 30s bridge auditions, follow [../trip-music-librosa/SKILL.md](../trip-music-librosa/SKILL.md). In `./work/edl.json`, enforce `audio.sfx_policy` from `styles/<style_id>.json`:
+- `"minimal_prestige"` (`cinema_doc`, `editorial_bento`, `super8_nostalgia`): blocks whoosh, shutter, riser, and sub-drop slideshow SFX while allowing opening ident stings.
+- `"accented_opt_in"` (`analog_scrapbook`, `wes_postcard`, `kinetic_montage`, `sitcom_cast`): allows opted-in SFX cues synced to cuts.
 
 ## Transition craft and 2-vCPU render optimizations
 

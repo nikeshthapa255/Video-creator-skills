@@ -16,4 +16,4 @@ When the `gemini-api` plugin is enabled and the user opts into paid previews, ge
 - Present each generated preview in the Gate 3 BGM Picker Artifact with its exact cost (`$0.08`/track) before generating a full-length bed.
 
 ## Option C: User-Supplied Local Track (`$0`)
-Accept any local `.mp3`, `.wav`, `.m4a`, or `.aac` file provided by the user. Never modify the original audio file; analyze it read-only with `scripts/bgm_analyzer.py` to generate `./work/beat_map.json`.
+Accept any local `.mp3`, `.wav`, `.m4a`, or `.aac` file provided by the user. Never modify the original audio file; analyze it read-only via [../../trip-music-librosa/SKILL.md](../../trip-music-librosa/SKILL.md) (`librosa_music_lab.py analyze`, or the `scripts/bgm_analyzer.py` compatibility wrapper) to generate `./work/beat_map.json`.

@@ -22,21 +22,23 @@ You are the Gate 3 music scout for Trip Cinema Studio. Source 3 to 4 license-saf
    - Candidate 3: higher-energy build/drop option for montage bursts or multi-track second-half lift.
    - Optional Candidate 4: user-supplied track or opted-in `lyria-3.5` preview.
    - Confirm every audio file is valid with `ffprobe` and matches its stated license. Never modify user-supplied originals.
-3. **Run harmonic, beat, vocal-density, and structure analysis**:
+3. **Run single-pass harmonic, beat, vocal-density, onset, and structure analysis**:
+   Follow [../skills/trip-music-librosa/SKILL.md](../skills/trip-music-librosa/SKILL.md) (`bgm_analyzer.py` delegates to the same engine):
    ```bash
-   python3 ../skills/trip-cinema/scripts/bgm_analyzer.py analyze \
+   python3 ../skills/trip-music-librosa/scripts/librosa_music_lab.py analyze \
      --input ./work/bgm_candidates/<track> \
      --output ./work/bgm_candidates/<slug>_beat_map.json
    ```
-   Inspect detected BPM, downbeats, energy drops, `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, and `instrumental_windows`. When `capabilities.librosa_ready` is `true`, follow [../skills/trip-music-librosa/SKILL.md](../skills/trip-music-librosa/SKILL.md) and run `../skills/trip-music-librosa/scripts/librosa_music_lab.py structure` (plus `loop-points` if the track needs extending or shortening to match film duration).
+   Inspect detected BPM, downbeats, energy drops, `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, `instrumental_windows`, `sections[]`, and `strong_onsets_sec`. Run `loop-points` if the track needs extending or shortening to match film duration.
 4. **Verify multi-track bridges and render 30s stitch previews**:
-   When pairing two tracks across acts, verify Track B's `camelot_code` appears in Track A's `compatible_camelot_codes`. Use `../skills/trip-music-librosa/scripts/librosa_music_lab.py find-bridge` when `librosa` is available to rank bar-aligned `(cut_a, start_b)` candidates before rendering a 30s 48 kHz bridge audition and listening via `view_file`:
+   When pairing two tracks across acts, verify Track B's `camelot_code` appears in Track A's `compatible_camelot_codes`. Rank bar-aligned `(cut_a, start_b)` candidates and render the top 30s 48 kHz bridge audition in one command, then listen via `view_file`:
    ```bash
-   python3 ../skills/trip-cinema/scripts/bgm_analyzer.py stitch-preview \
+   python3 ../skills/trip-music-librosa/scripts/librosa_music_lab.py find-bridge \
      --track-a <track_a> --track-b <track_b> \
-     --cut-a <sec> --start-b <sec> \
-     --out ./work/bgm_bridge_preview.mp3
+     --render-preview ./work/bgm_bridge_preview.mp3 \
+     --out ./work/bridge_candidates.json
    ```
+   Use `stitch-preview --cut-a <sec> --start-b <sec>` to audition alternate bridge timestamps.
 
 ## Output contract
 

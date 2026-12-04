@@ -120,7 +120,13 @@ PYTHON_PACKAGES: list[dict[str, str]] = [
         "name": "librosa",
         "pip_name": "librosa",
         "optional_group": "v0.3_intelligence",
-        "purpose": "High-accuracy BPM, beat, downbeat, and harmonic key extraction",
+        "purpose": "Single-pass BPM, beat, Camelot key, phrase structure, bridge, and loop analysis (trip-music-librosa)",
+    },
+    {
+        "name": "soundfile",
+        "pip_name": "soundfile",
+        "optional_group": "v0.3_intelligence",
+        "purpose": "Fast WAV/FLAC/OGG/MP3 decoding backend for librosa_music_lab.py",
     },
     {
         "name": "insightface",

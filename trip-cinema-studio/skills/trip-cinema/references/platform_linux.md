@@ -69,28 +69,22 @@ python3 scripts/generate_look_previews.py \
   --out-dir ./work/color_grades
 ```
 
-## Phase 3: Harmonic BGM analysis, librosa structure, and bridge previews
+## Phase 3: Unified librosa BGM analysis, bridges, and loops
 
-Spawn [bgm-scout.md](../../../agents/bgm-scout.md) or check [bgm_sources.md](./bgm_sources.md). Analyze every candidate for BPM, downbeats, `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, and `instrumental_windows`:
+Spawn [bgm-scout.md](../../../agents/bgm-scout.md) or check [bgm_sources.md](./bgm_sources.md). Follow [../../trip-music-librosa/SKILL.md](../../trip-music-librosa/SKILL.md) and run one single-pass analysis (`scripts/bgm_analyzer.py` is a thin wrapper delegating to `librosa_music_lab.py`) for BPM, downbeats, `estimated_key`, `camelot_code`, `vocal_density_curve`, `instrumental_windows`, `sections[]`, and `strong_onsets_sec`:
 
 ```bash
-python3 scripts/bgm_analyzer.py analyze --input <track_path> --output ./work/beat_map.json
+python3 ../trip-music-librosa/scripts/librosa_music_lab.py analyze \
+  --input <track_path> --output ./work/beat_map.json
 ```
 
-When `librosa` is installed (`pip install librosa soundfile`), follow [../../trip-music-librosa/SKILL.md](../../trip-music-librosa/SKILL.md) to segment song phrases, pinpoint percussive onsets for speed ramps, rank bar-aligned multi-track bridges, or plan musical loops:
+For multi-track cuts, rank Camelot-compatible bar joins and render the top 30s 48 kHz bridge preview in one command, then listen via `view_file`:
 
 ```bash
-python3 ../trip-music-librosa/scripts/librosa_music_lab.py structure --input <track_path> --out ./work/music_structure.json
-python3 ../trip-music-librosa/scripts/librosa_music_lab.py find-bridge --track-a <track_a> --track-b <track_b> --out ./work/bridge_candidates.json
-```
-
-For multi-track cuts, render a 30s 48 kHz bridge preview and listen via `view_file`:
-
-```bash
-python3 scripts/bgm_analyzer.py stitch-preview \
+python3 ../trip-music-librosa/scripts/librosa_music_lab.py find-bridge \
   --track-a <track_a> --track-b <track_b> \
-  --cut-a <sec> --start-b <sec> \
-  --out ./work/bgm_bridge_preview.mp3
+  --render-preview ./work/bgm_bridge_preview.mp3 \
+  --out ./work/bridge_candidates.json
 ```
 
 ## Phase 4A and Phase 4B: Deterministic EDL lint and pre-render plan audit

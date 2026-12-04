@@ -4,7 +4,7 @@ An Antigravity plugin that turns a local folder, explicit file list, Google Driv
 
 ## What changed in v0.3.1
 
-- **Dedicated `trip-music-librosa` sub-skill ([librosa](https://github.com/librosa/librosa))**: Adds [trip-music-librosa](./skills/trip-music-librosa/SKILL.md), [librosa_reference.md](./skills/trip-music-librosa/references/librosa_reference.md), and [librosa_music_lab.py](./skills/trip-music-librosa/scripts/librosa_music_lab.py) (`structure`, `find-bridge`, `loop-points`) for HPSS percussive beat/onset tracking, agglomerative phrase segmentation, `cross_similarity` multi-track harmonic bridge ranking, and `recurrence_matrix` musical loop/ending splices.
+- **Unified `trip-music-librosa` sub-skill ([librosa](https://github.com/librosa/librosa))**: Consolidates all Gate 3 music analysis, Camelot key matching, vocal-free speech pockets, phrase segmentation, `cross_similarity` bridge finding, 30s `stitch-preview` rendering, `recurrence_matrix` loop planning, and `catalog` into a single-pass CLI ([librosa_music_lab.py](./skills/trip-music-librosa/scripts/librosa_music_lab.py)) documented in [trip-music-librosa](./skills/trip-music-librosa/SKILL.md) and [librosa_reference.md](./skills/trip-music-librosa/references/librosa_reference.md). Shrinks `bgm_analyzer.py` to a thin compatibility wrapper (~37 lines) and removes duplicated Gate 3 bridge instructions from `trip-modern-craft`.
 
 ## What changed in v0.3.0
 
@@ -105,13 +105,13 @@ trip-cinema-studio/
     ├── trip-deep-discovery/
     │   └── SKILL.md                    # Sub-skill #1: Phase 1A + Phase 1B deep discovery runbook
     ├── trip-modern-craft/
-    │   └── SKILL.md                    # Sub-skill #2: Dynamic collages, cards, Gate 2B, bridges
+    │   └── SKILL.md                    # Sub-skill #2: Dynamic collages, cards, Gate 2B, sfx_policy
     ├── trip-music-librosa/
-    │   ├── SKILL.md                    # Sub-skill #3: librosa music structure, onsets, bridges, loops
+    │   ├── SKILL.md                    # Sub-skill #3: Unified librosa music, bridges, and loops
     │   ├── references/
     │   │   └── librosa_reference.md    # Upstream librosa v0.10/v0.11+ API & artifact reference
     │   └── scripts/
-    │       └── librosa_music_lab.py    # CLI: structure, find-bridge, loop-points
+    │       └── librosa_music_lab.py    # Single music CLI: analyze, find-bridge, stitch-preview, loop-points, catalog
     └── trip-plan-audit/
         └── SKILL.md                    # Sub-skill #4: Phase 4B 6-persona board + Phase 5 4-persona QA
 ```

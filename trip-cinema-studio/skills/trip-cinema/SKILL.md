@@ -21,8 +21,8 @@ Check `uname -s` first and read only the matching platform guide before Phase 0.
 | Linux host or cross-platform Python + FFmpeg stack | [references/platform_linux.md](./references/platform_linux.md) |
 | macOS host using zero-dependency Apple-signed JXA | [references/platform_macos.md](./references/platform_macos.md) |
 | Phase 1A and 1B deep discovery, Dual-POV sync, Whisper, OCR, 6-lens motifs | [../trip-deep-discovery/SKILL.md](../trip-deep-discovery/SKILL.md) |
-| Gate 2B cinema grades, Gate 3 harmonic bridges, Phase 4A dynamic collages | [../trip-modern-craft/SKILL.md](../trip-modern-craft/SKILL.md) |
-| Gate 3, Phase 4A, and Phase 4B music structure, onsets, bridges, and loops (`librosa`) | [../trip-music-librosa/SKILL.md](../trip-music-librosa/SKILL.md) |
+| Gate 2B cinema grades, Phase 4A dynamic collages, editorial cards, `sfx_policy` | [../trip-modern-craft/SKILL.md](../trip-modern-craft/SKILL.md) |
+| Gate 3, Phase 4A, and Phase 4B BGM analysis, Camelot bridges, phrases, and loops (`librosa`) | [../trip-music-librosa/SKILL.md](../trip-music-librosa/SKILL.md) |
 | Phase 4B 6-persona pre-render board and Phase 5 4-persona post-render QA | [../trip-plan-audit/SKILL.md](../trip-plan-audit/SKILL.md) |
 | Gate 3 BGM sourcing (CC0, Lyria 3.5, local track) | [references/bgm_sources.md](./references/bgm_sources.md) |
 | Authoring or checking `./work/edl.json` (EDL v2.0) | [references/edl_schema.json](./references/edl_schema.json) |
@@ -66,7 +66,7 @@ Follow [../trip-deep-discovery/SKILL.md](../trip-deep-discovery/SKILL.md):
 ## Phase 3: Harmonic music selection and Gate 3
 
 1. Gather 3 to 4 candidates matching `target_bpm_label` and `music_genre_hint` via [bgm-scout.md](../../agents/bgm-scout.md) or [references/bgm_sources.md](./references/bgm_sources.md).
-2. Run `bgm_analyzer.py analyze` to get BPM, downbeats, `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, and `instrumental_windows`. When `librosa` is installed, load [../trip-music-librosa/SKILL.md](../trip-music-librosa/SKILL.md) and run `librosa_music_lab.py` (`structure`, `find-bridge`, `loop-points`) to map song phrases, rank bar-aligned harmonic bridge points, and plan seamless loops before rendering a 30s 48 kHz bridge preview with `bgm_analyzer.py stitch-preview`.
+2. Follow [../trip-music-librosa/SKILL.md](../trip-music-librosa/SKILL.md) and run `../trip-music-librosa/scripts/librosa_music_lab.py analyze` (or its `bgm_analyzer.py analyze` wrapper) in one pass to get BPM, downbeats, `estimated_key`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, `instrumental_windows`, `sections[]`, and `strong_onsets_sec`. For multi-track cuts, run `find-bridge --render-preview ./work/bgm_bridge_preview.mp3` (and `loop-points` if extending or trimming a track).
 3. Present the **Gate 3 BGM picker artifact** (`UserFacing: true`, `RequestFeedback: true`) with auditionable previews and bridge MP3s. No voiceover. Wait for approval.
 
 ## Phase 4: EDL v2.0 craft (4A), 6-persona pre-render board (4B), and Gate 4

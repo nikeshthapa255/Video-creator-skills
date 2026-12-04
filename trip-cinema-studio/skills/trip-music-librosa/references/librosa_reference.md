@@ -30,11 +30,10 @@ Recommended install: `pip install librosa soundfile` (targets `librosa >= 0.10`,
 
 | Analysis artifact | Produced by | Consumed by | EDL and review impact |
 | :--- | :--- | :--- | :--- |
-| `./work/beat_map.json` | `bgm_analyzer.py analyze` | `trip-director`, `lint_edl.py`, `plan-music-director` | Provides `bpm`, `beats_sec`, `downbeats_sec`, `camelot_code`, `compatible_camelot_codes`, and `instrumental_windows`. |
-| `./work/music_structure.json` | `librosa_music_lab.py structure` | `bgm-scout`, `trip-director`, `plan-music-director` | Maps musical `sections[]` (`intro`, `dialogue_pocket`, `climax_drop`, `outro_resolve`) and `strong_onsets_sec` to chapters and speed ramps. |
-| `./work/bridge_candidates.json` | `librosa_music_lab.py find-bridge` | `bgm-scout`, `plan-music-director` | Supplies ranked `(cut_a_sec, start_b_sec)` and ready-to-run `bgm_analyzer.py stitch-preview` commands. |
+| `./work/beat_map.json` | `librosa_music_lab.py analyze` (or `bgm_analyzer.py analyze` shim) | `bgm-scout`, `trip-director`, `lint_edl.py`, `plan-music-director` | Single-pass JSON containing `bpm`, `beats_sec`, `downbeats_sec`, `camelot_code`, `compatible_camelot_codes`, `vocal_density_curve`, `instrumental_windows`, `sections[]`, `energy_drops_sec`, and `strong_onsets_sec`. |
+| `./work/bridge_candidates.json` | `librosa_music_lab.py find-bridge` | `bgm-scout`, `plan-music-director` | Supplies ranked `(cut_a_sec, start_b_sec)` pairs and optional immediate `--render-preview` MP3 output. |
 | `./work/loop_plan.json` | `librosa_music_lab.py loop-points` | `trip-director`, `plan-music-director` | Supplies beat-aligned `(jump_from_sec, jump_to_sec)` splice bars to match film duration while preserving the real musical ending. |
-| `./work/bgm_bridge_preview.mp3` | `bgm_analyzer.py stitch-preview` | Gate 3 user, `plan-music-director` (`view_file`) | Auditionable 30s 48 kHz MP3 crossfade bridge checked before rendering. |
+| `./work/bgm_bridge_preview.mp3` | `librosa_music_lab.py stitch-preview` (or `find-bridge --render-preview`) | Gate 3 user, `plan-music-director` (`view_file`) | Auditionable 30s 48 kHz MP3 crossfade bridge checked before rendering. |
 
 ## Reusable Python recipes
 
